@@ -31,4 +31,4 @@ jobs:
           dart run flutter_launcher_icons
           bash scripts/build_android.sh --lite --target lib/main.dart
       - uses: actions/upload-artifact@v4
-        with: { name: MornyeEnhancer, path: mornye/build/app/outputs/flutter-apk/*.apk }
+        with: { name: MornyeNEXT, path: mornye/build/app/outputs/flutter-apk/*.apk }

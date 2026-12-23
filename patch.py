@@ -1,4 +1,4 @@
-import pathlib, shutil, sys
+import pathlib, re, shutil, sys
 
 root = pathlib.Path(sys.argv[1])
 here = pathlib.Path(__file__).parent
@@ -25,7 +25,7 @@ edit(tab, "    final about = _Destination(\n", """    final enhancer = _Destinat
       id: _Page.enhancer,
       icon: Icons.tune,
       iconColor: Colors.purple,
-      title: 'MornyeEnhancer',
+      title: 'Mornye NEXT',
       subtitle: 'Extra options',
       keywords: const ['glass', 'navigation'],
       pageBuilder: () => const MornyeEnhancerPage(),
@@ -65,4 +65,24 @@ edit(bar, """          onGlassLiftChanged: (lifted) {
                   }
                 },
 """)
+edit('android/app/src/main/AndroidManifest.xml', 'android:label="Mornye"', 'android:label="Mornye NEXT"')
+
+imp = "import 'package:mornye/enhancer.dart';\n"
+edit('lib/main.dart', "import 'package:mornye/app.dart';\n", imp + "import 'package:mornye/app.dart';\n")
+edit('lib/main.dart', "      runApp(\n", "      await loadEnhancer();\n      runApp(\n")
+
+icons = re.compile(r'\b(?:CupertinoIcons\.(?:backward_fill|forward_fill|pause_fill|play_fill|quote_bubble)|Icons\.(?:skip_previous|skip_next|pause|play_arrow|lyrics_outlined))\b')
+for path in ('lib/widgets/player_playback_controls.dart', 'lib/widgets/mini_player.dart',
+             'lib/widgets/mornye_player_layout.dart', 'lib/screens/now_playing_screen.dart'):
+    f = root / path
+    text, count = icons.subn(lambda m: f'enhancerIcon({m[0]})', f.read_text())
+    if not count:
+        sys.exit(f'{path}: no player icons found')
+    # A chosen icon is not a constant
+    text = re.sub(r'\bconst ((?:App)?Icon\(\s*enhancerIcon)', r'\1', text)
+    f.write_text(imp + text)
+
+edit('lib/widgets/app_icon.dart', "_adaptive && icon != null ?", "_adaptive && icon != null && !enhancerKeeps(icon) ?")
+edit('lib/widgets/app_icon.dart', "import 'package:material_ui/material_ui.dart';\n",
+     "import 'package:material_ui/material_ui.dart';\n" + imp)
 print('patched')

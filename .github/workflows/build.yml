@@ -5,14 +5,22 @@ jobs:
     runs-on: ubuntu-latest
     env:
       MORNYE_DISCORD_SDK: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with: { repository: mornyeapp/Mornye, ref: v5.5.5, path: mornye }
       - run: python3 patch.py mornye
+      - name: Free runner disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/swift /usr/local/.ghcup /usr/local/share/boost /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/lib/android/sdk/ndk/*
+          docker system prune -af || true
+          df -h
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 25 }
-      - run: sudo apt-get update && sudo apt-get install -y libclang-dev
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libclang-dev && sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
       - run: rustup show
         working-directory: mornye/rust_backend
       - run: |
@@ -20,7 +28,7 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;30.0.16248370" "platforms;android-37.0" "build-tools;37.0.0" "cmake;4.1.2"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
       - uses: subosito/flutter-action@v2
-        with: { channel: stable, flutter-version-file: mornye/.fvmrc, cache: true }
+        with: { channel: stable, flutter-version-file: mornye/.fvmrc, cache: false }
       - name: Signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -38,5 +46,6 @@ jobs:
           dart scripts/prepare_flutter_sdk.dart
           dart run flutter_launcher_icons
           bash scripts/build_android.sh --lite --target lib/main.dart
+          rm -rf rust_backend/target/release/build rust_backend/target/release/deps || true
       - uses: actions/upload-artifact@v4
         with: { name: MornyeNEXT, path: mornye/build/app/outputs/flutter-apk/*.apk }

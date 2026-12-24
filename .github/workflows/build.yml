@@ -33,11 +33,16 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           : "${KEYSTORE_BASE64:?missing secret}"
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/next.jks"
+          # Read the alias from the key itself, and fail now rather than after the build
+          info=$(keytool -J-Duser.language=en -list -v -keystore "$RUNNER_TEMP/next.jks" -storepass "$KEYSTORE_PASSWORD") || { echo "Wrong KEYSTORE_PASSWORD or damaged KEYSTORE_BASE64"; exit 1; }
+          KEY_ALIAS=$(printf '%s\n' "$info" | sed -n 's/^Alias name: //p' | head -n 1)
+          test -n "$KEY_ALIAS" || { echo "No key in the keystore"; exit 1; }
+          if printf '%s\n' "$info" | grep -q '^Keystore type: PKCS12'; then KEY_PASSWORD="$KEYSTORE_PASSWORD"; fi
+          keytool -certreq -alias "$KEY_ALIAS" -keystore "$RUNNER_TEMP/next.jks" -storepass "$KEYSTORE_PASSWORD" -keypass "$KEY_PASSWORD" > /dev/null || { echo "Wrong KEY_PASSWORD"; exit 1; }
           printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' "$RUNNER_TEMP/next.jks" "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > mornye/android/key.properties
       - working-directory: mornye
         run: |

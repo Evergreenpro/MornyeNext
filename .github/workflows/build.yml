@@ -3,6 +3,8 @@ on: [push, workflow_dispatch]
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       MORNYE_DISCORD_SDK: "0"
       CARGO_INCREMENTAL: "0"
@@ -44,6 +46,7 @@ jobs:
           if printf '%s\n' "$info" | grep -q '^Keystore type: PKCS12'; then KEY_PASSWORD="$KEYSTORE_PASSWORD"; fi
           keytool -certreq -alias "$KEY_ALIAS" -keystore "$RUNNER_TEMP/next.jks" -storepass "$KEYSTORE_PASSWORD" -keypass "$KEY_PASSWORD" > /dev/null || { echo "Wrong KEY_PASSWORD"; exit 1; }
           printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' "$RUNNER_TEMP/next.jks" "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > mornye/android/key.properties
+      - run: python3 patch.py --flutter "$FLUTTER_ROOT"
       - working-directory: mornye
         run: |
           flutter pub get
@@ -54,3 +57,7 @@ jobs:
           rm -rf rust_backend/target/release/build rust_backend/target/release/deps || true
       - uses: actions/upload-artifact@v4
         with: { name: MornyeNEXT, path: mornye/build/app/outputs/flutter-apk/*.apk }
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v5.5.$((500 + GITHUB_RUN_NUMBER))" mornye/build/app/outputs/flutter-apk/*.apk --repo "$GITHUB_REPOSITORY" --title "Mornye NEXT 5.5.$((500 + GITHUB_RUN_NUMBER))" --notes "New Mornye NEXT build"

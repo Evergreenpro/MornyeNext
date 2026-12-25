@@ -245,4 +245,47 @@ scan = 'lib/providers/local_library_provider.dart'
 edit(scan, '      completion.complete();\n', '      completion.complete();\n      if (ref.mounted) unawaited(enhancerLinkPlaylists(ref));\n')
 add_import(scan)
 
+# Playlist rows: fall back to the song file's own artwork
+rows = 'lib/screens/library_tracks_folder_screen.dart'
+edit(rows, '''child: effectiveCoverUrl != null && effectiveCoverUrl.isNotEmpty
+                    ? _buildTrackCover(
+                        context,
+                        effectiveCoverUrl,
+                        size,
+                        songFile: inMemoryHistoryItem?.filePath,
+                        hasFile: hasFile,
+                      )
+                    : TrackCoverPlaceholder(size: size),''',
+     '''child: _buildTrackCover(
+                  context,
+                  effectiveCoverUrl ?? '',
+                  size,
+                  songFile: inMemoryHistoryItem?.filePath,
+                  hasFile: true,
+                ),''')
+edit(rows, '''    return LocalOrNetworkCoverImage(
+      url: coverUrl,
+      width: size,''', '''    if (coverUrl.isEmpty) {
+      return EmbeddedCoverFallback(
+        key: ValueKey(entry.track.id),
+        songFile: songFile,
+        findSongFile: () => firstTrackSongFile(
+          [entry.track],
+          library: LibraryDatabase.instance,
+          history: HistoryDatabase.instance,
+        ),
+        placeholder: placeholder(),
+        builder: (_, preview) => LocalOrNetworkCoverImage(
+          url: preview,
+          width: size,
+          height: size,
+          placeholder: (_) => placeholder(),
+        ),
+      );
+    }
+
+    return LocalOrNetworkCoverImage(
+      url: coverUrl,
+      width: size,''')
+
 print('patched')

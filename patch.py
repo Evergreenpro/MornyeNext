@@ -443,6 +443,7 @@ for name in classic:
     code = urllib.request.urlopen(url).read().decode()
     for other in classic:
         code = code.replace(f'package:mornye/widgets/{other}.dart', f'package:mornye/classic/{other}.dart')
+    code = code.replace('NowPlayingRoute.growingPage(', 'NowPlayingRoute.growingPage(context: context,')
     (root / f'lib/classic/{name}.dart').write_text(code)
 
 shell = 'lib/screens/main_shell.dart'

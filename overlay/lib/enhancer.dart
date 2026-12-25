@@ -1,10 +1,15 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'dart:async';
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:mornye/providers/music_player_provider.dart';
+import 'package:mornye/providers/playback_provider.dart';
+import 'package:mornye/services/m3u_playlist_service.dart';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
-import 'package:flutter/widgets.dart' show mornyeIconHook;
+import 'package:flutter/widgets.dart' show AppLifecycleListener, mornyeIconHook;
 import 'package:mornye/models/download_history.dart';
 import 'package:mornye/models/track.dart';
 import 'package:mornye/providers/download_history_provider.dart';
@@ -94,10 +99,32 @@ Future<void> loadEnhancer() =>
       enhancerAccent = accent == null ? null : Color(accent);
       enhancerHideDownload.value =
           prefs.getBool('enhancer_hide_download') ?? false;
+      for (final part in _themeParts.keys) {
+        final value = prefs.getInt('enhancer_theme_$part');
+        if (value != null) _themeColors[part] = Color(value);
+      }
+      _autoTheme = prefs.getBool('enhancer_theme_auto') ?? false;
+      _m3uFolder = prefs.getString('enhancer_m3u_folder');
+      _m3uOn = prefs.getBool('enhancer_m3u') ?? false;
     });
+
+/// Bumped when an option changes, for widgets that cache what they draw.
+final enhancerRevision = ValueNotifier<int>(0);
+
+/// Rebuilds the whole app so a change shows at once.
+void enhancerRefresh() {
+  enhancerRevision.value++;
+  void visit(Element element) {
+    element.markNeedsBuild();
+    element.visitChildren(visit);
+  }
+
+  WidgetsBinding.instance.rootElement?.visitChildren(visit);
+}
 
 Future<void> _setOriginalGlass(bool value) async {
   enhancerOriginalGlass.value = value;
+  enhancerRefresh();
   final prefs = await SharedPreferences.getInstance();
   await prefs.setBool(_originalGlassKey, value);
 }
@@ -233,7 +260,7 @@ class MornyeEnhancerPage extends StatelessWidget {
               valueListenable: enhancerSameImages,
               builder: (context, same, _) => SettingsSwitchItem(
                 title: 'Same artist and cover images',
-                subtitle: 'Show your uploads everywhere. Restart to apply fully',
+                subtitle: 'Show your uploads everywhere',
                 value: same,
                 onChanged: _setSameImages,
               ),
@@ -246,11 +273,21 @@ class MornyeEnhancerPage extends StatelessWidget {
                 value: hide,
                 onChanged: (value) async {
                   enhancerHideDownload.value = value;
+                  enhancerRefresh();
                   final prefs = await SharedPreferences.getInstance();
                   await prefs.setBool('enhancer_hide_download', value);
                 },
               ),
             ),
+            ListTile(
+              title: const Text('Themer'),
+              subtitle: const Text('Auto theme from artwork, or your own colours'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const _ThemerPage()),
+              ),
+            ),
+            const _M3uSettings(),
             ListTile(
               title: const Text('Icons'),
               subtitle: const Text('Pick Material or Mornye, icon by icon'),
@@ -290,6 +327,7 @@ class _IconsPageState extends State<_IconsPage> {
       _iconStyles[name] = style;
       _rebuildReplacements();
     });
+    enhancerRefresh();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('enhancer_icon_$name', style.name);
   }
@@ -330,7 +368,6 @@ class _IconsPageState extends State<_IconsPage> {
               ],
             ),
           ),
-        const ListTile(subtitle: Text('Restart the app to apply everywhere.')),
       ],
     ),
   );
@@ -347,6 +384,7 @@ class EnhancerAccentTile extends StatefulWidget {
 class _EnhancerAccentTileState extends State<EnhancerAccentTile> {
   Future<void> _save(Color? color) async {
     setState(() => enhancerAccent = color);
+    enhancerRefresh();
     final prefs = await SharedPreferences.getInstance();
     if (color == null) {
       await prefs.remove('enhancer_accent');
@@ -356,47 +394,9 @@ class _EnhancerAccentTileState extends State<EnhancerAccentTile> {
   }
 
   Future<void> _pick() async {
-    var hsv = HSVColor.fromColor(enhancerAccent ?? const Color(0xff0071e3));
-    final color = await showDialog<Color>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setDialog) {
-          Widget slider(String label, double value, double max, HSVColor Function(double) to) => Row(
-            children: [
-              SizedBox(width: 80, child: Text(label)),
-              Expanded(
-                child: Slider(
-                  value: value,
-                  max: max,
-                  onChanged: (v) => setDialog(() => hsv = to(v)),
-                ),
-              ),
-            ],
-          );
-          return AlertDialog(
-            title: const Text('Accent colour'),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                CircleAvatar(radius: 28, backgroundColor: hsv.toColor()),
-                slider('Hue', hsv.hue, 360, hsv.withHue),
-                slider('Strength', hsv.saturation, 1, hsv.withSaturation),
-                slider('Brightness', hsv.value, 1, hsv.withValue),
-              ],
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('Cancel'),
-              ),
-              TextButton(
-                onPressed: () => Navigator.pop(context, hsv.toColor()),
-                child: const Text('Use'),
-              ),
-            ],
-          );
-        },
-      ),
+    final color = await enhancerPickColor(
+      context,
+      enhancerAccent ?? const Color(0xff0071e3),
     );
     if (color != null) await _save(color);
   }
@@ -404,7 +404,7 @@ class _EnhancerAccentTileState extends State<EnhancerAccentTile> {
   @override
   Widget build(BuildContext context) => ListTile(
     title: const Text('Custom accent colour'),
-    subtitle: const Text('Restart the app to apply. Hold to reset'),
+    subtitle: const Text('Hold to reset'),
     trailing: CircleAvatar(
       radius: 14,
       backgroundColor: enhancerAccent ?? Colors.grey,
@@ -414,28 +414,58 @@ class _EnhancerAccentTileState extends State<EnhancerAccentTile> {
   );
 }
 
-Future<bool> _isSaved(dynamic ref, Track track) async {
-  final history = ref.read(downloadHistoryProvider.notifier);
-  if (await history.findByTrackAndArtistAsync(track.name, track.artistName) !=
-      null) {
-    return true;
-  }
-  final local = await ref
-      .read(localLibraryProvider.notifier)
-      .findExistingAsync(
-        isrc: track.isrc,
-        trackName: track.name,
-        artistName: track.artistName,
-      );
-  return local != null;
+/// The songs with no file here, found the way playback finds files.
+Future<List<Track>> _missing(WidgetRef ref, List<Track> tracks) async {
+  final paths = await ref
+      .read(playbackProvider.notifier)
+      .resolveTrackFilePaths(tracks);
+  return [
+    for (var i = 0; i < tracks.length; i++)
+      if (paths[i] == null) tracks[i],
+  ];
 }
 
-Future<bool> enhancerAllDownloaded(WidgetRef ref, List<Track> tracks) async {
-  if (tracks.isEmpty) return false;
-  for (final track in tracks) {
-    if (!await _isSaved(ref, track)) return false;
-  }
-  return true;
+Future<bool> enhancerAllDownloaded(WidgetRef ref, List<Track> tracks) async =>
+    tracks.isNotEmpty && (await _missing(ref, tracks)).isEmpty;
+
+void enhancerShowUndownloaded(
+  BuildContext context,
+  WidgetRef ref,
+  String title,
+  List<Track> tracks,
+) {
+  final missing = _missing(ref, tracks);
+  Navigator.of(context).push(
+    MaterialPageRoute<void>(
+      builder: (_) => Scaffold(
+        appBar: AppBar(title: Text('Not downloaded: $title')),
+        body: FutureBuilder<List<Track>>(
+          future: missing,
+          builder: (context, snapshot) {
+            final songs = snapshot.data;
+            if (songs == null) {
+              return Center(
+                child: Text(snapshot.hasError ? 'Could not check' : 'Checking…'),
+              );
+            }
+            if (songs.isEmpty) {
+              return const Center(child: Text('Everything is downloaded'));
+            }
+            return ListView(
+              padding: const EdgeInsets.only(bottom: 120),
+              children: [
+                for (final song in songs)
+                  ListTile(
+                    title: Text(song.name),
+                    subtitle: Text(song.artistName),
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
+    ),
+  );
 }
 
 /// After a Library scan: records the playlist songs that have a file here.
@@ -485,3 +515,581 @@ Future<void> enhancerLinkPlaylists(Ref ref) async {
     debugPrint('Mornye NEXT playlists: $error');
   }
 }
+
+// ---------------------------------------------------------------- Themer
+
+const _themeParts = <String, String>{
+  'background': 'Background',
+  'surface': 'Cards and sheets',
+  'text': 'Text',
+};
+final _themeColors = <String, Color>{};
+bool _autoTheme = false;
+Uri? _autoArt;
+final _autoSchemes = <Brightness, ColorScheme>{};
+
+/// Lays your colours, or the artwork's, over Mornye's theme.
+ThemeData enhancerTheme(ThemeData base) {
+  final auto = _autoTheme ? _autoSchemes[base.brightness] : null;
+  final background = auto?.surface ?? _themeColors['background'];
+  final surface = auto?.surfaceContainer ?? _themeColors['surface'];
+  final text = auto?.onSurface ?? _themeColors['text'];
+  final accent = auto?.primary ?? enhancerAccent;
+  if (background == null && surface == null && text == null && accent == null) {
+    return base;
+  }
+  return base.copyWith(
+    colorScheme: base.colorScheme.copyWith(
+      primary: accent,
+      onPrimary: auto?.onPrimary,
+      surface: background,
+      onSurface: text,
+      surfaceContainer: surface,
+      surfaceContainerLow: surface,
+      surfaceContainerHigh: surface,
+      surfaceContainerHighest: surface,
+    ),
+    primaryColor: accent,
+    scaffoldBackgroundColor: background,
+    canvasColor: background,
+    cardColor: surface,
+    textTheme: text == null
+        ? null
+        : base.textTheme.apply(bodyColor: text, displayColor: text),
+  );
+}
+
+/// Called with the artwork of what is playing.
+void enhancerFollowArt(Uri? art) {
+  if (!_autoTheme || art == null || art == _autoArt) return;
+  _autoArt = art;
+  unawaited(_readArt(art));
+}
+
+Future<void> _readArt(Uri art) async {
+  try {
+    final ImageProvider image = art.scheme.startsWith('http')
+        ? CachedNetworkImageProvider(
+            art.toString(),
+            cacheManager: CoverCacheManager.instance,
+          )
+        : FileImage(File.fromUri(art));
+    for (final brightness in Brightness.values) {
+      _autoSchemes[brightness] = await ColorScheme.fromImageProvider(
+        provider: image,
+        brightness: brightness,
+      );
+    }
+    if (_autoTheme && art == _autoArt) enhancerRefresh();
+  } catch (error) {
+    debugPrint('Mornye NEXT theme: $error');
+  }
+}
+
+class _ThemerPage extends ConsumerStatefulWidget {
+  const _ThemerPage();
+
+  @override
+  ConsumerState<_ThemerPage> createState() => _ThemerPageState();
+}
+
+class _ThemerPageState extends ConsumerState<_ThemerPage> {
+  Future<void> _setAuto(bool value) async {
+    setState(() => _autoTheme = value);
+    _autoArt = null;
+    enhancerFollowArt(ref.read(currentMediaItemProvider).value?.artUri);
+    enhancerRefresh();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('enhancer_theme_auto', value);
+  }
+
+  Future<void> _set(String part, Color? color) async {
+    setState(() {
+      if (color == null) {
+        _themeColors.remove(part);
+      } else {
+        _themeColors[part] = color;
+      }
+    });
+    enhancerRefresh();
+    final prefs = await SharedPreferences.getInstance();
+    if (color == null) {
+      await prefs.remove('enhancer_theme_$part');
+    } else {
+      await prefs.setInt('enhancer_theme_$part', color.toARGB32());
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Themer')),
+    body: ListView(
+      padding: const EdgeInsets.only(bottom: 120),
+      children: [
+        SettingsSwitchItem(
+          title: 'Auto theme',
+          subtitle: 'Colours follow the artwork of the current song',
+          value: _autoTheme,
+          onChanged: _setAuto,
+        ),
+        const EnhancerAccentTile(),
+        for (final MapEntry(key: part, value: label) in _themeParts.entries)
+          ListTile(
+            title: Text(label),
+            subtitle: const Text('Hold to reset'),
+            trailing: CircleAvatar(
+              radius: 14,
+              backgroundColor: _themeColors[part] ?? Colors.grey,
+            ),
+            onTap: () async {
+              final color = await enhancerPickColor(
+                context,
+                _themeColors[part] ?? Theme.of(context).colorScheme.surface,
+              );
+              if (color != null) await _set(part, color);
+            },
+            onLongPress: () => _set(part, null),
+          ),
+      ],
+    ),
+  );
+}
+
+// ----------------------------------------------------------- Colour picker
+
+Future<Color?> enhancerPickColor(BuildContext context, Color start) =>
+    showDialog<Color>(
+      context: context,
+      builder: (_) => _ColorDialog(start),
+    );
+
+class _ColorDialog extends StatefulWidget {
+  const _ColorDialog(this.start);
+
+  final Color start;
+
+  @override
+  State<_ColorDialog> createState() => _ColorDialogState();
+}
+
+class _ColorDialogState extends State<_ColorDialog> {
+  static const double _width = 260;
+  static const double _height = 180;
+
+  late HSVColor _hsv = HSVColor.fromColor(widget.start);
+  late final _hex = TextEditingController(text: _code(widget.start));
+
+  static String _code(Color color) => (color.toARGB32() & 0xffffff)
+      .toRadixString(16)
+      .padLeft(6, '0')
+      .toUpperCase();
+
+  @override
+  void dispose() {
+    _hex.dispose();
+    super.dispose();
+  }
+
+  void _show(HSVColor hsv) => setState(() {
+    _hsv = hsv;
+    _hex.text = _code(hsv.toColor());
+  });
+
+  void _square(Offset at) => _show(
+    _hsv
+        .withSaturation((at.dx / _width).clamp(0.0, 1.0))
+        .withValue(1 - (at.dy / _height).clamp(0.0, 1.0)),
+  );
+
+  void _hue(Offset at) =>
+      _show(_hsv.withHue((at.dx / _width).clamp(0.0, 1.0) * 360));
+
+  Widget _knob(Color color) => Container(
+    width: 22,
+    height: 22,
+    decoration: BoxDecoration(
+      color: color,
+      shape: BoxShape.circle,
+      border: Border.all(color: Colors.white, width: 3),
+      boxShadow: const [BoxShadow(color: Colors.black45, blurRadius: 4)],
+    ),
+  );
+
+  Widget _fill(List<Color> colors, {bool down = false}) => DecoratedBox(
+    decoration: BoxDecoration(
+      borderRadius: BorderRadius.circular(14),
+      gradient: LinearGradient(
+        begin: down ? Alignment.topCenter : Alignment.centerLeft,
+        end: down ? Alignment.bottomCenter : Alignment.centerRight,
+        colors: colors,
+      ),
+    ),
+    child: const SizedBox.expand(),
+  );
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    content: SizedBox(
+      width: _width,
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            GestureDetector(
+              onPanDown: (d) => _square(d.localPosition),
+              onPanUpdate: (d) => _square(d.localPosition),
+              child: SizedBox(
+                width: _width,
+                height: _height,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    _fill([
+                      Colors.white,
+                      HSVColor.fromAHSV(1, _hsv.hue, 1, 1).toColor(),
+                    ]),
+                    _fill([Colors.transparent, Colors.black], down: true),
+                    Positioned(
+                      left: _hsv.saturation * _width - 11,
+                      top: (1 - _hsv.value) * _height - 11,
+                      child: _knob(_hsv.toColor()),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            GestureDetector(
+              onPanDown: (d) => _hue(d.localPosition),
+              onPanUpdate: (d) => _hue(d.localPosition),
+              child: SizedBox(
+                width: _width,
+                height: 28,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    _fill([
+                      for (var h = 0; h <= 360; h += 60)
+                        HSVColor.fromAHSV(1, (h % 360).toDouble(), 1, 1).toColor(),
+                    ]),
+                    Positioned(
+                      left: _hsv.hue / 360 * _width - 11,
+                      top: 3,
+                      child: _knob(
+                        HSVColor.fromAHSV(1, _hsv.hue % 360, 1, 1).toColor(),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final value in const [
+                  0xff1ed760, 0xff0071e3, 0xffaf52de, 0xffff2d55,
+                  0xffff9500, 0xffffcc00, 0xff000000, 0xffffffff,
+                ])
+                  GestureDetector(
+                    onTap: () => _show(HSVColor.fromColor(Color(value))),
+                    child: _knob(Color(value)),
+                  ),
+              ],
+            ),
+            TextField(
+              controller: _hex,
+              maxLength: 6,
+              decoration: const InputDecoration(prefixText: '#', counterText: ''),
+              onSubmitted: (text) {
+                final value = int.tryParse(text, radix: 16);
+                if (value != null && text.length == 6) {
+                  _show(HSVColor.fromColor(Color(0xff000000 | value)));
+                }
+              },
+            ),
+          ],
+        ),
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancel'),
+      ),
+      TextButton(
+        onPressed: () => Navigator.pop(context, _hsv.toColor()),
+        child: const Text('Use'),
+      ),
+    ],
+  );
+}
+
+// ------------------------------------------------------------ M3U8 export
+
+bool _m3uOn = false;
+String? _m3uFolder;
+Timer? _m3uTimer;
+
+bool _syncing = false;
+
+String _safeName(String name) =>
+    name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
+
+/// One file name per playlist, numbered when two share a name.
+Map<String, String> _fileNames(Iterable<(String, String)> playlists) {
+  final names = <String, String>{};
+  for (final (id, name) in playlists) {
+    var stem = _safeName(name);
+    for (var i = 2; names.containsValue(stem); i++) {
+      stem = '${_safeName(name)} ($i)';
+    }
+    names[id] = stem;
+  }
+  return names;
+}
+
+String _songs(Iterable<Track> tracks) => [
+  for (final track in tracks) '${track.name}|${track.artistName}',
+].join('\n');
+
+/// The songs a playlist file holds, in order. Lines added by other apps count.
+List<Track> _readPlaylist(String content) {
+  final tracks = <Track>[];
+  var ownPathNext = false;
+  var info = '';
+  for (final raw in content.split('\n')) {
+    final line = raw.trim();
+    if (line.startsWith('#MORNYE:') || line.startsWith('#MORNYE-ONLY:')) {
+      tracks.add(
+        Track.fromJson(
+          jsonDecode(line.substring(line.indexOf(':') + 1))
+              as Map<String, dynamic>,
+        ),
+      );
+      ownPathNext = line.startsWith('#MORNYE:');
+      info = '';
+    } else if (line.startsWith('#EXTINF:')) {
+      info = line;
+    } else if (line.isNotEmpty && !line.startsWith('#')) {
+      if (!ownPathNext) {
+        tracks.addAll(M3uPlaylistService.parseM3u('$info\n$line'));
+      }
+      ownPathNext = false;
+      info = '';
+    }
+  }
+  return tracks;
+}
+
+/// Files are the source of truth: brings the library in line with them.
+Future<void> enhancerSync(Ref ref) async {
+  await loadEnhancer();
+  final folder = _m3uFolder;
+  if (!_m3uOn || folder == null || _syncing || !ref.mounted) return;
+  _syncing = true;
+  try {
+    final directory = Directory(folder);
+    if (!await directory.exists()) return;
+    final files = <String, File>{};
+    await for (final entry in directory.list()) {
+      final name = entry.path.split(Platform.pathSeparator).last;
+      if (entry is File && name.toLowerCase().endsWith('.m3u8')) {
+        files[name.substring(0, name.length - 5)] = entry;
+      }
+    }
+    final prefs = await SharedPreferences.getInstance();
+    final known = prefs.getStringList('enhancer_m3u_names') ?? const <String>[];
+    final notifier = ref.read(libraryCollectionsProvider.notifier);
+    await notifier.ensurePlaylistLoaded(''); // waits for the library itself
+    await notifier.ensurePlaylistsLoaded([
+      for (final p in ref.read(libraryCollectionsProvider).playlists) p.id,
+    ]);
+    final byName = {
+      for (final MapEntry(key: id, value: stem) in _fileNames([
+        for (final p in ref.read(libraryCollectionsProvider).playlists)
+          (p.id, p.name),
+      ]).entries)
+        stem: id,
+    };
+
+    // A file that was deleted takes its playlist with it. An empty folder is
+    // treated as a mistake, never as "delete everything".
+    if (files.isNotEmpty) {
+      for (final name in known) {
+        final id = byName[name];
+        if (!files.containsKey(name) && id != null) {
+          await notifier.deletePlaylists([id]);
+        }
+      }
+    }
+
+    for (final MapEntry(key: name, value: file) in files.entries) {
+      var id = byName[name];
+      // First meeting of a playlist and a file: the app's copy is written out
+      if (id != null && !known.contains(name)) continue;
+      final songs = _readPlaylist(await file.readAsString());
+      id ??= await notifier.createPlaylist(name);
+      await notifier.ensurePlaylistLoaded(id);
+      var playlist = ref.read(libraryCollectionsProvider).playlistById(id);
+      if (playlist == null) continue;
+      if (_songs(playlist.tracks.map((e) => e.track)) != _songs(songs)) {
+        if (playlist.tracks.isNotEmpty) {
+          await notifier.removeTracksFromPlaylist(id, [
+            for (final entry in playlist.tracks) entry.key,
+          ]);
+        }
+        if (songs.isNotEmpty) {
+          await notifier.addTracksToPlaylist(
+            id,
+            songs,
+            preserveOccurrences: true,
+          );
+        }
+      }
+      for (final type in const ['jpg', 'jpeg', 'png']) {
+        final image = File('$folder/$name.$type');
+        if (!await image.exists()) continue;
+        final current = playlist.coverImagePath;
+        if (current == null ||
+            !await File(current).exists() ||
+            sha1.convert(await File(current).readAsBytes()) !=
+                sha1.convert(await image.readAsBytes())) {
+          await notifier.setPlaylistCover(id, image.path);
+        }
+        break;
+      }
+    }
+  } catch (error) {
+    debugPrint('Mornye NEXT playlist sync: $error');
+    return;
+  } finally {
+    _syncing = false;
+  }
+  enhancerExportPlaylists(ref);
+}
+
+/// Called after every change to the library's playlists.
+void enhancerExportPlaylists(Ref ref) {
+  if (_syncing) return;
+  _m3uTimer?.cancel();
+  _m3uTimer = Timer(const Duration(seconds: 2), () => _writePlaylists(ref));
+}
+
+Future<void> _writePlaylists(Ref ref) async {
+  await loadEnhancer();
+  final folder = _m3uFolder;
+  if (!_m3uOn || folder == null || _syncing || !ref.mounted) return;
+  try {
+    final notifier = ref.read(libraryCollectionsProvider.notifier);
+    await notifier.ensurePlaylistLoaded('');
+    await notifier.ensurePlaylistsLoaded([
+      for (final p in ref.read(libraryCollectionsProvider).playlists) p.id,
+    ]);
+    final playlists = ref.read(libraryCollectionsProvider).playlists;
+    final names = _fileNames([for (final p in playlists) (p.id, p.name)]);
+    for (final playlist in playlists) {
+      final tracks = [for (final entry in playlist.tracks) entry.track];
+      final paths = await ref
+          .read(playbackProvider.notifier)
+          .resolveTrackFilePaths(tracks);
+      final text = StringBuffer('#EXTM3U\n');
+      for (var i = 0; i < tracks.length; i++) {
+        final track = tracks[i];
+        final path = paths[i] == null
+            ? null
+            : M3uPlaylistService.exportPathFor(paths[i]!);
+        final data = jsonEncode(track.toJson());
+        if (path == null) {
+          text.writeln('#MORNYE-ONLY:$data');
+        } else {
+          text
+            ..writeln('#MORNYE:$data')
+            ..writeln(
+              '#EXTINF:${track.duration},${track.artistName} - ${track.name}',
+            )
+            ..writeln(path);
+        }
+      }
+      final stem = names[playlist.id]!;
+      await File('$folder/$stem.m3u8').writeAsString(text.toString());
+      final cover = playlist.coverImagePath;
+      if (cover != null && await File(cover).exists()) {
+        final bytes = await File(cover).readAsBytes();
+        await File('$folder/$stem.jpg').writeAsBytes(bytes);
+      }
+    }
+    // Deleted or renamed in the app: remove what was written for the old name
+    final prefs = await SharedPreferences.getInstance();
+    for (final old in prefs.getStringList('enhancer_m3u_names') ?? const []) {
+      if (names.containsValue(old)) continue;
+      for (final type in const ['m3u8', 'jpg']) {
+        final file = File('$folder/$old.$type');
+        if (await file.exists()) await file.delete();
+      }
+    }
+    await prefs.setStringList('enhancer_m3u_names', names.values.toList());
+  } catch (error) {
+    debugPrint('Mornye NEXT m3u8: $error');
+  }
+}
+
+/// Reads the folder at launch and every time the app comes back.
+void enhancerStartPlaylistSync(WidgetRef ref) => ref.read(_playlistSync);
+
+final _playlistSync = Provider<Ref>((ref) {
+  final listener = AppLifecycleListener(onResume: () => enhancerSync(ref));
+  ref.onDispose(listener.dispose);
+  unawaited(enhancerSync(ref));
+  return ref;
+});
+
+class _M3uSettings extends ConsumerStatefulWidget {
+  const _M3uSettings();
+
+  @override
+  ConsumerState<_M3uSettings> createState() => _M3uSettingsState();
+}
+
+class _M3uSettingsState extends ConsumerState<_M3uSettings> {
+  Future<void> _save() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('enhancer_m3u', _m3uOn);
+    final folder = _m3uFolder;
+    if (folder != null) await prefs.setString('enhancer_m3u_folder', folder);
+    await enhancerSync(ref.read(_playlistSync));
+  }
+
+  Future<void> _pickFolder() async {
+    // ignore: deprecated_member_use
+    final folder = await FilePicker.getDirectoryPath();
+    if (folder == null || !mounted) return;
+    setState(() => _m3uFolder = folder);
+    // A new folder has no history of files yet
+    (await SharedPreferences.getInstance()).remove('enhancer_m3u_names');
+    await _save();
+  }
+
+  @override
+  Widget build(BuildContext context) => Column(
+    children: [
+      SettingsSwitchItem(
+        title: 'Save playlists as M3U8',
+        subtitle: 'Your playlists follow the files in this folder',
+        value: _m3uOn,
+        onChanged: (value) async {
+          setState(() => _m3uOn = value);
+          await _save();
+          if (value && _m3uFolder == null) await _pickFolder();
+        },
+      ),
+      ListTile(
+        title: const Text('Playlist folder'),
+        subtitle: Text(_m3uFolder ?? 'Not chosen'),
+        onTap: _pickFolder,
+      ),
+    ],
+  );
+}
+

@@ -25,7 +25,7 @@ def edit(path, old, new):
 # The glass renderer and shaders that 5.5.1 shipped with
 edit('pubspec.yaml', 'liquid_glass_widgets: 1.30.0', 'liquid_glass_widgets: 1.23.0')
 
-edit('android/app/build.gradle.kts', 'applicationId = "com.zarz.mornye"', 'applicationId = "com.evergreenpro.Mornyenext"')
+edit('android/app/build.gradle.kts', 'applicationId = "com.zarz.mornye"', 'applicationId = "com.evergreenpro.mornyenext"')
 
 shutil.copy(here / 'overlay/lib/enhancer.dart', root / 'lib/enhancer.dart')
 
@@ -287,5 +287,167 @@ edit(rows, '''    return LocalOrNetworkCoverImage(
     return LocalOrNetworkCoverImage(
       url: coverUrl,
       width: size,''')
+
+# Options apply at once
+edit(bar, '    enhancerOriginalGlass.addListener(_onEnhancerChanged);\n', '    enhancerOriginalGlass.addListener(_onEnhancerChanged);\n    enhancerRevision.addListener(_onEnhancerChanged);\n')
+edit(bar, '    enhancerOriginalGlass.removeListener(_onEnhancerChanged);\n', '    enhancerOriginalGlass.removeListener(_onEnhancerChanged);\n    enhancerRevision.removeListener(_onEnhancerChanged);\n')
+
+# Themer
+wrap = 'lib/theme/dynamic_color_wrapper.dart'
+edit(wrap, '    // Both styles build below the same _DynamicColorBuilder.', """    enhancerFollowArt(
+      ref.watch(currentMediaItemProvider.select((item) => item.value?.artUri)),
+    );
+    // Both styles build below the same _DynamicColorBuilder.""")
+text = (root / wrap).read_text()
+start = text.index('        if (themeSettings.style == AppThemeStyle.mornye) {')
+end = text.index('  /// Apply AMOLED colors')
+body = text[start:end]
+body = body.replace('            MornyeTheme.build(\n', '            enhancerTheme(MornyeTheme.build(\n')
+body = body.replace('              glassOutlines: themeSettings.mornyeGlassOutlines,\n            ),\n', '              glassOutlines: themeSettings.mornyeGlassOutlines,\n            )),\n')
+body = body.replace('              pureBlack: themeSettings.useAmoled,\n            ),\n', '              pureBlack: themeSettings.useAmoled,\n            )),\n')
+body = body.replace('return builder(lightTheme, darkTheme, themeSettings.themeMode);', 'return builder(enhancerTheme(lightTheme), enhancerTheme(darkTheme), themeSettings.themeMode);')
+(root / wrap).write_text(text[:start] + body + text[end:])
+text = (root / wrap).read_text()
+if "providers/music_player_provider.dart" not in text:
+    add_import(wrap, "import 'package:mornye/providers/music_player_provider.dart';\n")
+add_import(wrap)
+
+# Playlist menu: what is not downloaded
+edit(folder, '''          networkOfflineTracksAction(context, ref, tracks),
+''', '''          networkOfflineTracksAction(context, ref, tracks),
+          if (isPlaylistMode)
+            ContextMenuAction(
+              icon: Icons.download_for_offline_outlined,
+              label: 'Show undownloaded songs',
+              onSelected: () => enhancerShowUndownloaded(context, ref, title, tracks),
+            ),
+''')
+
+# Hide Download on your own playlists too
+edit(folder, '''  Widget _buildDownloadAllCenterButton(List<Track> tracks) {
+    return HeaderCircleButton(''', '''  String? _savedKey;
+  bool _playlistSaved = false;
+
+  Widget _buildDownloadAllCenterButton(List<Track> tracks) {
+    if (enhancerHideDownload.value) {
+      final key = '${identityHashCode(ref.read(downloadHistoryProvider))}:'
+          '${tracks.map((t) => t.id).join(',')}';
+      if (key != _savedKey) {
+        _savedKey = key;
+        enhancerAllDownloaded(ref, tracks).then((saved) {
+          if (mounted && saved != _playlistSaved) {
+            setState(() => _playlistSaved = saved);
+          }
+        });
+      }
+      if (_playlistSaved) return const SizedBox.shrink();
+    }
+    return HeaderCircleButton(''')
+add_import(folder)
+if "providers/download_history_provider.dart" not in (root / folder).read_text():
+    add_import(folder, "import 'package:mornye/providers/download_history_provider.dart';\n")
+edit(playlist, "final key = _tracks.map((t) => t.id).join(',');", "final key = '${identityHashCode(ref.read(downloadHistoryProvider))}:${_tracks.map((t) => t.id).join(',')}';")
+if "providers/download_history_provider.dart" not in (root / playlist).read_text():
+    add_import(playlist, "import 'package:mornye/providers/download_history_provider.dart';\n")
+
+# Add to playlist: songs already there can be added anyway
+store = 'lib/providers/library_collections_provider.dart'
+edit(store, '  Future<bool> addTrackToPlaylist(String playlistId, Track track) => _mutate(\n', '''  Future<void> addTrackAnyway(String playlistId, Track track) async {
+    await ensurePlaylistLoaded(playlistId);
+    await _mutate(() async {
+      final now = DateTime.now();
+      final key = '${trackCollectionKey(track)}#again${now.microsecondsSinceEpoch}';
+      await _db.upsertPlaylistTrack(
+        playlistId: playlistId,
+        trackKey: key,
+        trackJson: jsonEncode(track.toJson()),
+        addedAt: now.toIso8601String(),
+        playlistUpdatedAt: now.toIso8601String(),
+      );
+      _replacePlaylistById(
+        playlistId,
+        (current) => current.copyWith(
+          tracks: [
+            ...current.tracks,
+            CollectionTrackEntry(key: key, track: track, addedAt: now),
+          ],
+          trackKeys: {...current.trackKeys, key},
+          updatedAt: now,
+        ),
+      );
+      _invalidatePlaylistPickerSummaries();
+    });
+  }
+
+  Future<bool> addTrackToPlaylist(String playlistId, Track track) => _mutate(
+''')
+edit(store, '    _mutationTail = operation.then<void>(\n', '    operation.then<void>((_) => enhancerExportPlaylists(ref)).ignore();\n    _mutationTail = operation.then<void>(\n')
+add_import(store)
+
+picker = 'lib/widgets/playlist_picker_sheet.dart'
+edit(picker, '''                          enabled: !isAlreadyIn && !_isSubmitting,
+                          selected: isSelected,
+                          onTap: !isAlreadyIn && !_isSubmitting
+                              ? () => _toggle(playlist.id)
+                              : null,''', '''                          enabled: !_isSubmitting,
+                          selected: isSelected,
+                          onTap: _isSubmitting
+                              ? null
+                              : isAlreadyIn
+                              ? () => _addAnyway(playlist)
+                              : () => _toggle(playlist.id),''')
+edit(picker, '  Future<void> _createPlaylist() async {\n', '''  Future<void> _addAnyway(PlaylistPickerSummary playlist) async {
+    final add = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('Already added'),
+        content: Text('This is already in ${playlist.name}.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('Add anyway'),
+          ),
+        ],
+      ),
+    );
+    if (add != true || !mounted) return;
+    final notifier = ref.read(libraryCollectionsProvider.notifier);
+    for (final track in widget.tracks) {
+      await notifier.addTrackAnyway(playlist.id, track);
+    }
+    if (!mounted) return;
+    showAppSnackBar(
+      context,
+      content: Text(context.l10n.collectionAddedToPlaylist(playlist.name)),
+    );
+  }
+
+  Future<void> _createPlaylist() async {
+''')
+
+enhancer_call = """    enhancerFollowArt("""
+edit(wrap, enhancer_call, """    enhancerStartPlaylistSync(ref);
+    enhancerFollowArt(""")
+
+# Original navigation bar: the real 5.5.1 widgets, side by side with the new ones
+import urllib.request
+
+classic = ('mornye_bottom_bar', 'mornye_chrome', 'mornye_selection_pill', 'mini_player')
+(root / 'lib/classic').mkdir(exist_ok=True)
+for name in classic:
+    url = f'https://raw.githubusercontent.com/mornyeapp/Mornye/v5.5.1/lib/widgets/{name}.dart'
+    code = urllib.request.urlopen(url).read().decode()
+    for other in classic:
+        code = code.replace(f'package:mornye/widgets/{other}.dart', f'package:mornye/classic/{other}.dart')
+    (root / f'lib/classic/{name}.dart').write_text(code)
+
+shell = 'lib/screens/main_shell.dart'
+edit(shell, 'builder: (context, _) => MornyeBottomBar(',
+     'builder: (context, _) => (enhancerOriginalGlass.value\n                                  ? classic.MornyeBottomBar.new\n                                  : MornyeBottomBar.new)(')
+add_import(shell, imp + "import 'package:mornye/classic/mornye_bottom_bar.dart' as classic;\n")
 
 print('patched')

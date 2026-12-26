@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'dart:async';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:mornye/providers/music_player_provider.dart';
 import 'package:mornye/providers/playback_provider.dart';
 import 'package:mornye/services/m3u_playlist_service.dart';
@@ -104,6 +105,11 @@ Future<void> loadEnhancer() =>
         if (value != null) _themeColors[part] = Color(value);
       }
       _autoTheme = prefs.getBool('enhancer_theme_auto') ?? false;
+      _themeOn = prefs.getBool('enhancer_theme_on') ?? false;
+      _autoStyle = prefs.getString('enhancer_theme_auto_style') ?? 'neutral';
+      _generateStyle = prefs.getString('enhancer_theme_gen_style') ?? 'neutral';
+      final base = prefs.getInt('enhancer_theme_base');
+      if (base != null) _baseColor = Color(base);
       _m3uFolder = prefs.getString('enhancer_m3u_folder');
       _m3uOn = prefs.getBool('enhancer_m3u') ?? false;
     });
@@ -520,39 +526,98 @@ Future<void> enhancerLinkPlaylists(Ref ref) async {
 
 const _themeParts = <String, String>{
   'background': 'Background',
+  'background_highlight': 'Background highlight',
   'surface': 'Cards and sheets',
+  'surface_highlight': 'Raised cards and menus',
+  'surface_press': 'Pressed cards',
   'text': 'Text',
+  'text_subdued': 'Secondary text',
+  'accent': 'Accent',
+  'on_accent': 'Text on accent',
+  'accent_highlight': 'Second accent',
+  'tinted': 'Tinted buttons and chips',
+  'decorative': 'Lines and borders',
+  'decorative_subdued': 'Faint dividers',
+  'announcement': 'Highlights',
+  'negative': 'Errors and delete',
+  'scrim': 'Dimming behind sheets',
 };
+const _styles = ['light', 'neutral', 'dark'];
 final _themeColors = <String, Color>{};
+bool _themeOn = false;
 bool _autoTheme = false;
+String _autoStyle = 'neutral';
+String _generateStyle = 'neutral';
+Color _baseColor = const Color(0xff0077b6);
 Uri? _autoArt;
-final _autoSchemes = <Brightness, ColorScheme>{};
+var _autoColors = <String, Color>{};
 
-/// Lays your colours, or the artwork's, over Mornye's theme.
+/// A whole palette from one colour.
+Map<String, Color> _palette(Color seed, String style) {
+  final c = ColorScheme.fromSeed(
+    seedColor: seed,
+    brightness: style == 'light' ? Brightness.light : Brightness.dark,
+    dynamicSchemeVariant: style == 'neutral'
+        ? DynamicSchemeVariant.fidelity
+        : DynamicSchemeVariant.tonalSpot,
+  );
+  return {
+    'background': c.surface,
+    'background_highlight': c.surfaceContainerLow,
+    'surface': c.surfaceContainer,
+    'surface_highlight': c.surfaceContainerHigh,
+    'surface_press': c.surfaceContainerHighest,
+    'text': c.onSurface,
+    'text_subdued': c.onSurfaceVariant,
+    'accent': c.primary,
+    'on_accent': c.onPrimary,
+    'accent_highlight': c.secondary,
+    'tinted': c.secondaryContainer,
+    'decorative': c.outline,
+    'decorative_subdued': c.outlineVariant,
+    'announcement': c.tertiary,
+    'negative': c.error,
+    'scrim': c.scrim,
+  };
+}
+
+/// Lays your colours, or the artwork's, over the app's theme.
 ThemeData enhancerTheme(ThemeData base) {
-  final auto = _autoTheme ? _autoSchemes[base.brightness] : null;
-  final background = auto?.surface ?? _themeColors['background'];
-  final surface = auto?.surfaceContainer ?? _themeColors['surface'];
-  final text = auto?.onSurface ?? _themeColors['text'];
-  final accent = auto?.primary ?? enhancerAccent;
-  if (background == null && surface == null && text == null && accent == null) {
-    return base;
-  }
+  final colors = <String, Color>{
+    if (enhancerAccent != null) 'accent': enhancerAccent!,
+    if (_themeOn) ..._themeColors,
+    if (_themeOn && _autoTheme) ..._autoColors,
+  };
+  if (colors.isEmpty) return base;
+  final background = colors['background'];
+  final surface = colors['surface'];
+  final text = colors['text'];
+  final accent = colors['accent'];
   return base.copyWith(
     colorScheme: base.colorScheme.copyWith(
       primary: accent,
-      onPrimary: auto?.onPrimary,
+      onPrimary: colors['on_accent'],
+      secondary: colors['accent_highlight'],
+      secondaryContainer: colors['tinted'],
+      tertiary: colors['announcement'],
+      error: colors['negative'],
       surface: background,
       onSurface: text,
+      onSurfaceVariant: colors['text_subdued'],
+      surfaceContainerLowest: background,
+      surfaceContainerLow: colors['background_highlight'],
       surfaceContainer: surface,
-      surfaceContainerLow: surface,
-      surfaceContainerHigh: surface,
-      surfaceContainerHighest: surface,
+      surfaceContainerHigh: colors['surface_highlight'],
+      surfaceContainerHighest: colors['surface_press'],
+      outline: colors['decorative'],
+      outlineVariant: colors['decorative_subdued'],
+      scrim: colors['scrim'],
     ),
     primaryColor: accent,
     scaffoldBackgroundColor: background,
     canvasColor: background,
     cardColor: surface,
+    dividerColor: colors['decorative_subdued'],
     textTheme: text == null
         ? null
         : base.textTheme.apply(bodyColor: text, displayColor: text),
@@ -561,7 +626,7 @@ ThemeData enhancerTheme(ThemeData base) {
 
 /// Called with the artwork of what is playing.
 void enhancerFollowArt(Uri? art) {
-  if (!_autoTheme || art == null || art == _autoArt) return;
+  if (!_themeOn || !_autoTheme || art == null || art == _autoArt) return;
   _autoArt = art;
   unawaited(_readArt(art));
 }
@@ -574,13 +639,10 @@ Future<void> _readArt(Uri art) async {
             cacheManager: CoverCacheManager.instance,
           )
         : FileImage(File.fromUri(art));
-    for (final brightness in Brightness.values) {
-      _autoSchemes[brightness] = await ColorScheme.fromImageProvider(
-        provider: image,
-        brightness: brightness,
-      );
-    }
-    if (_autoTheme && art == _autoArt) enhancerRefresh();
+    final scheme = await ColorScheme.fromImageProvider(provider: image);
+    if (art != _autoArt) return;
+    _autoColors = _palette(scheme.primary, _autoStyle);
+    enhancerRefresh();
   } catch (error) {
     debugPrint('Mornye NEXT theme: $error');
   }
@@ -594,31 +656,67 @@ class _ThemerPage extends ConsumerStatefulWidget {
 }
 
 class _ThemerPageState extends ConsumerState<_ThemerPage> {
-  Future<void> _setAuto(bool value) async {
-    setState(() => _autoTheme = value);
+  void _restartAuto() {
     _autoArt = null;
+    _autoColors = {};
     enhancerFollowArt(ref.read(currentMediaItemProvider).value?.artUri);
-    enhancerRefresh();
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool('enhancer_theme_auto', value);
   }
 
-  Future<void> _set(String part, Color? color) async {
-    setState(() {
-      if (color == null) {
-        _themeColors.remove(part);
-      } else {
-        _themeColors[part] = color;
-      }
-    });
+  Future<void> _save() async {
+    setState(() {});
     enhancerRefresh();
     final prefs = await SharedPreferences.getInstance();
-    if (color == null) {
-      await prefs.remove('enhancer_theme_$part');
-    } else {
-      await prefs.setInt('enhancer_theme_$part', color.toARGB32());
+    await prefs.setBool('enhancer_theme_on', _themeOn);
+    await prefs.setBool('enhancer_theme_auto', _autoTheme);
+    await prefs.setString('enhancer_theme_auto_style', _autoStyle);
+    await prefs.setString('enhancer_theme_gen_style', _generateStyle);
+    await prefs.setInt('enhancer_theme_base', _baseColor.toARGB32());
+    for (final part in _themeParts.keys) {
+      final color = _themeColors[part];
+      if (color == null) {
+        await prefs.remove('enhancer_theme_$part');
+      } else {
+        await prefs.setInt('enhancer_theme_$part', color.toARGB32());
+      }
     }
   }
+
+  Widget _heading(String text) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 24, 16, 8),
+    child: Text(text, style: Theme.of(context).textTheme.titleMedium),
+  );
+
+  Widget _stylePicker(String value, ValueChanged<String> onChanged) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 16),
+    child: Wrap(
+      spacing: 8,
+      children: [
+        for (final style in _styles)
+          ChoiceChip(
+            label: Text('${style[0].toUpperCase()}${style.substring(1)}'),
+            selected: value == style,
+            onSelected: (_) => onChanged(style),
+          ),
+      ],
+    ),
+  );
+
+  Widget _colorRow(String label, Color? color, ValueChanged<Color?> onChanged) =>
+      ListTile(
+        title: Text(label),
+        trailing: CircleAvatar(
+          radius: 14,
+          backgroundColor: color ?? Colors.grey,
+        ),
+        onTap: () async {
+          final picked = await enhancerPickColor(
+            context,
+            color ?? Theme.of(context).colorScheme.primary,
+          );
+          if (picked != null) onChanged(picked);
+        },
+        onLongPress: () => onChanged(null),
+      );
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -627,29 +725,76 @@ class _ThemerPageState extends ConsumerState<_ThemerPage> {
       padding: const EdgeInsets.only(bottom: 120),
       children: [
         SettingsSwitchItem(
-          title: 'Auto theme',
-          subtitle: 'Colours follow the artwork of the current song',
-          value: _autoTheme,
-          onChanged: _setAuto,
+          title: 'Enabled',
+          subtitle: 'Apply your theme to the app',
+          value: _themeOn,
+          onChanged: (value) {
+            _themeOn = value;
+            _restartAuto();
+            _save();
+          },
         ),
-        const EnhancerAccentTile(),
-        for (final MapEntry(key: part, value: label) in _themeParts.entries)
-          ListTile(
-            title: Text(label),
-            subtitle: const Text('Hold to reset'),
-            trailing: CircleAvatar(
-              radius: 14,
-              backgroundColor: _themeColors[part] ?? Colors.grey,
-            ),
-            onTap: () async {
-              final color = await enhancerPickColor(
-                context,
-                _themeColors[part] ?? Theme.of(context).colorScheme.surface,
-              );
-              if (color != null) await _set(part, color);
+        _heading('Generate theme'),
+        _colorRow('Base colour', _baseColor, (color) {
+          _baseColor = color ?? const Color(0xff0077b6);
+          _save();
+        }),
+        _stylePicker(_generateStyle, (style) {
+          _generateStyle = style;
+          _save();
+        }),
+        Padding(
+          padding: const EdgeInsets.all(16),
+          child: FilledButton(
+            onPressed: () {
+              _themeColors
+                ..clear()
+                ..addAll(_palette(_baseColor, _generateStyle));
+              _themeOn = true;
+              _save();
             },
-            onLongPress: () => _set(part, null),
+            child: const Text('Generate theme'),
           ),
+        ),
+        _heading('Auto theme'),
+        SettingsSwitchItem(
+          title: 'Match current song',
+          subtitle: 'Generate a theme from the current artwork',
+          value: _autoTheme,
+          onChanged: (value) {
+            _autoTheme = value;
+            if (value) _themeOn = true;
+            _restartAuto();
+            _save();
+          },
+        ),
+        _stylePicker(_autoStyle, (style) {
+          _autoStyle = style;
+          _restartAuto();
+          _save();
+        }),
+        _heading('Complete control'),
+        for (final MapEntry(key: part, value: label) in _themeParts.entries)
+          _colorRow(label, _themeColors[part], (color) {
+            if (color == null) {
+              _themeColors.remove(part);
+            } else {
+              _themeColors[part] = color;
+              _themeOn = true;
+            }
+            _save();
+          }),
+        ListTile(
+          leading: const Icon(Icons.restart_alt),
+          title: const Text('Reset theme'),
+          onTap: () {
+            _themeColors.clear();
+            _themeOn = false;
+            _autoTheme = false;
+            _restartAuto();
+            _save();
+          },
+        ),
       ],
     ),
   );
@@ -834,6 +979,9 @@ Timer? _m3uTimer;
 
 bool _syncing = false;
 
+/// What the last save or read did, shown under the switch.
+final _m3uStatus = ValueNotifier<String>('');
+
 String _safeName(String name) =>
     name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
 
@@ -962,7 +1110,7 @@ Future<void> enhancerSync(Ref ref) async {
       }
     }
   } catch (error) {
-    debugPrint('Mornye NEXT playlist sync: $error');
+    _m3uStatus.value = 'Could not read the folder: $error';
     return;
   } finally {
     _syncing = false;
@@ -1030,8 +1178,9 @@ Future<void> _writePlaylists(Ref ref) async {
       }
     }
     await prefs.setStringList('enhancer_m3u_names', names.values.toList());
+    _m3uStatus.value = 'Saved ${names.length} playlists';
   } catch (error) {
-    debugPrint('Mornye NEXT m3u8: $error');
+    _m3uStatus.value = 'Could not save: $error';
   }
 }
 
@@ -1053,43 +1202,62 @@ class _M3uSettings extends ConsumerStatefulWidget {
 }
 
 class _M3uSettingsState extends ConsumerState<_M3uSettings> {
-  Future<void> _save() async {
+  /// Writes every playlist now, then keeps the folder and library in step.
+  Future<void> _start() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('enhancer_m3u', _m3uOn);
-    final folder = _m3uFolder;
-    if (folder != null) await prefs.setString('enhancer_m3u_folder', folder);
-    await enhancerSync(ref.read(_playlistSync));
-  }
-
-  Future<void> _pickFolder() async {
-    // ignore: deprecated_member_use
-    final folder = await FilePicker.getDirectoryPath();
-    if (folder == null || !mounted) return;
-    setState(() => _m3uFolder = folder);
-    // A new folder has no history of files yet
-    (await SharedPreferences.getInstance()).remove('enhancer_m3u_names');
-    await _save();
+    if (!_m3uOn) return;
+    if (Platform.isAndroid &&
+        !(await Permission.manageExternalStorage.request()).isGranted) {
+      _m3uStatus.value = 'Allow "All files access" for Mornye NEXT first';
+      return;
+    }
+    if (_m3uFolder == null) {
+      // ignore: deprecated_member_use
+      final folder = await FilePicker.getDirectoryPath();
+      if (folder == null) return;
+      _m3uFolder = folder;
+    }
+    if (!mounted) return;
+    setState(() {});
+    await prefs.setString('enhancer_m3u_folder', _m3uFolder!);
+    // Turning it on: the app's playlists are written out first
+    await prefs.remove('enhancer_m3u_names');
+    _m3uStatus.value = 'Saving…';
+    final Ref store = ref.read(_playlistSync);
+    await _writePlaylists(store);
+    await enhancerSync(store);
   }
 
   @override
-  Widget build(BuildContext context) => Column(
-    children: [
-      SettingsSwitchItem(
-        title: 'Save playlists as M3U8',
-        subtitle: 'Your playlists follow the files in this folder',
-        value: _m3uOn,
-        onChanged: (value) async {
-          setState(() => _m3uOn = value);
-          await _save();
-          if (value && _m3uFolder == null) await _pickFolder();
-        },
-      ),
-      ListTile(
-        title: const Text('Playlist folder'),
-        subtitle: Text(_m3uFolder ?? 'Not chosen'),
-        onTap: _pickFolder,
-      ),
-    ],
+  Widget build(BuildContext context) => ValueListenableBuilder<String>(
+    valueListenable: _m3uStatus,
+    builder: (context, status, _) => Column(
+      children: [
+        SettingsSwitchItem(
+          title: 'Save playlists as M3U8',
+          subtitle: status.isEmpty
+              ? 'Your playlists follow the files in the folder'
+              : status,
+          value: _m3uOn,
+          onChanged: (value) {
+            setState(() => _m3uOn = value);
+            _start();
+          },
+        ),
+        ListTile(
+          title: const Text('Playlist folder'),
+          subtitle: Text(_m3uFolder ?? 'Not chosen'),
+          onTap: () {
+            setState(() {
+              _m3uFolder = null;
+              _m3uOn = true;
+            });
+            _start();
+          },
+        ),
+      ],
+    ),
   );
 }
 

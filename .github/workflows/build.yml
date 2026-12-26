@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
-        with: { repository: mornyeapp/Mornye, ref: v5.5.5, path: mornye }
+        with: { repository: mornyeapp/Mornye, ref: v5.6.0, path: mornye }
       - run: python3 patch.py mornye
       - name: Free runner disk space
         run: |
@@ -27,7 +27,7 @@ jobs:
         working-directory: mornye/rust_backend
       - run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;30.0.16248370" "platforms;android-37.0" "build-tools;37.0.0" "cmake;4.1.2"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;30.0.16248370" "platforms;android-37.0" "build-tools;37.0.0" "cmake;4.4.5"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
       - uses: subosito/flutter-action@v2
         with: { channel: stable, flutter-version-file: mornye/.fvmrc, cache: false }
@@ -60,4 +60,4 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "v5.5.$((500 + GITHUB_RUN_NUMBER))" mornye/build/app/outputs/flutter-apk/*.apk --repo "$GITHUB_REPOSITORY" --title "Mornye NEXT 5.5.$((500 + GITHUB_RUN_NUMBER))" --notes "New Mornye NEXT build"
+        run: gh release create "v5.6.$GITHUB_RUN_NUMBER" mornye/build/app/outputs/flutter-apk/*.apk --repo "$GITHUB_REPOSITORY" --title "Mornye NEXT 5.6.$GITHUB_RUN_NUMBER" --notes "New Mornye NEXT build"

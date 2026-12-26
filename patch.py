@@ -23,7 +23,7 @@ def edit(path, old, new):
     f.write_text(text.replace(old, new))
 
 # The glass renderer and shaders that 5.5.1 shipped with
-edit('pubspec.yaml', 'liquid_glass_widgets: 1.30.0', 'liquid_glass_widgets: 1.23.0')
+edit('pubspec.yaml', 'liquid_glass_widgets: 1.32.1', 'liquid_glass_widgets: 1.23.0')
 
 edit('android/app/build.gradle.kts', 'applicationId = "com.zarz.mornye"', 'applicationId = "com.evergreenpro.mornyenext"')
 
@@ -140,10 +140,10 @@ add_import('lib/screens/home_tab.dart')  # search results is a part of it
 edit('lib/main.dart', "      await loadEnhancer();\n", "      await loadEnhancer();\n      unawaited(enhancerRefreshImages());\n")
 # Own releases, numbered by build, so the update checker works
 run = int(os.environ.get('GITHUB_RUN_NUMBER', '0'))
-version = f'5.5.{500 + run}'
-edit('pubspec.yaml', 'version: 5.5.5+183', f'version: {version}+{1000 + run}')
-edit('lib/constants/app_info.dart', "version = '5.5.5';", f"version = '{version}';")
-edit('lib/constants/app_info.dart', "buildNumber = '183';", f"buildNumber = '{1000 + run}';")
+version = f'5.6.{run}'
+edit('pubspec.yaml', 'version: 5.6.0+184', f'version: {version}+{1000 + run}')
+edit('lib/constants/app_info.dart', "version = '5.6.0';", f"version = '{version}';")
+edit('lib/constants/app_info.dart', "buildNumber = '184';", f"buildNumber = '{1000 + run}';")
 updates = 'lib/services/update_checker.dart'
 edit(updates, "? AppInfo.githubRepo\n", "? 'evergreenpro/MornyeNext'\n")
 edit(updates, 'forceUpdateThreshold = 3;', 'forceUpdateThreshold = 1000000;')
@@ -180,38 +180,7 @@ for line in ("import 'package:mornye/widgets/library_artist_picture.dart';\n",
     if line not in text:
         add_import(mix, line)
 
-# Search inside a playlist
 folder = 'lib/screens/library_tracks_folder_screen.dart'
-edit(folder, '  Object? _playlistLoadError;\n', "  Object? _playlistLoadError;\n  String _enhancerQuery = '';\n")
-edit(folder, '    entries = _orderDraft ?? _sortedEntries(entries, sort);\n', """    entries = _orderDraft ?? _sortedEntries(entries, sort);
-    if (_enhancerQuery.isNotEmpty && !_editingOrder) {
-      entries = [
-        for (final entry in entries)
-          if ('${entry.track.name} ${entry.track.artistName} ${entry.track.albumName}'
-              .toLowerCase()
-              .contains(_enhancerQuery))
-            entry,
-      ];
-    }
-""")
-edit(folder, '        if (loadingPlaylist)\n', """        if (widget.mode == LibraryTracksFolderMode.playlist && !_editingOrder)
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              child: TextField(
-                key: const ValueKey('next-playlist-search'),
-                decoration: const InputDecoration(
-                  prefixIcon: Icon(Icons.search),
-                  hintText: 'Search this playlist',
-                ),
-                onChanged: (value) => setState(
-                  () => _enhancerQuery = value.trim().toLowerCase(),
-                ),
-              ),
-            ),
-          ),
-        if (loadingPlaylist)
-""")
 
 # Hide Download on a saved playlist
 header = 'lib/widgets/collection_header_actions.dart'
@@ -244,49 +213,6 @@ add_import(playlist)
 scan = 'lib/providers/local_library_provider.dart'
 edit(scan, '      completion.complete();\n', '      completion.complete();\n      if (ref.mounted) unawaited(enhancerLinkPlaylists(ref));\n')
 add_import(scan)
-
-# Playlist rows: fall back to the song file's own artwork
-rows = 'lib/screens/library_tracks_folder_screen.dart'
-edit(rows, '''child: effectiveCoverUrl != null && effectiveCoverUrl.isNotEmpty
-                    ? _buildTrackCover(
-                        context,
-                        effectiveCoverUrl,
-                        size,
-                        songFile: inMemoryHistoryItem?.filePath,
-                        hasFile: hasFile,
-                      )
-                    : TrackCoverPlaceholder(size: size),''',
-     '''child: _buildTrackCover(
-                  context,
-                  effectiveCoverUrl ?? '',
-                  size,
-                  songFile: inMemoryHistoryItem?.filePath,
-                  hasFile: true,
-                ),''')
-edit(rows, '''    return LocalOrNetworkCoverImage(
-      url: coverUrl,
-      width: size,''', '''    if (coverUrl.isEmpty) {
-      return EmbeddedCoverFallback(
-        key: ValueKey(entry.track.id),
-        songFile: songFile,
-        findSongFile: () => firstTrackSongFile(
-          [entry.track],
-          library: LibraryDatabase.instance,
-          history: HistoryDatabase.instance,
-        ),
-        placeholder: placeholder(),
-        builder: (_, preview) => LocalOrNetworkCoverImage(
-          url: preview,
-          width: size,
-          height: size,
-          placeholder: (_) => placeholder(),
-        ),
-      );
-    }
-
-    return LocalOrNetworkCoverImage(
-      url: coverUrl,
-      width: size,''')
 
 # Options apply at once
 edit(bar, '    enhancerOriginalGlass.addListener(_onEnhancerChanged);\n', '    enhancerOriginalGlass.addListener(_onEnhancerChanged);\n    enhancerRevision.addListener(_onEnhancerChanged);\n')
@@ -444,11 +370,58 @@ for name in classic:
     for other in classic:
         code = code.replace(f'package:mornye/widgets/{other}.dart', f'package:mornye/classic/{other}.dart')
     code = code.replace('NowPlayingRoute.growingPage(', 'NowPlayingRoute.growingPage(context: context,')
+    # Old bar, always as liquid glass, whatever the phone is rated as
+    code = code.replace('ref.watch(mornyeLiquidGlassProvider)', 'true')
+    code = code.replace('ref.watch(mornyeGlassLevelProvider)', 'MornyeGlassLevel.liquid')
+    code = code.replace('widget.blurEnabled', 'true')
     (root / f'lib/classic/{name}.dart').write_text(code)
 
 shell = 'lib/screens/main_shell.dart'
 edit(shell, 'builder: (context, _) => MornyeBottomBar(',
      'builder: (context, _) => (enhancerOriginalGlass.value\n                                  ? classic.MornyeBottomBar.new\n                                  : MornyeBottomBar.new)(')
 add_import(shell, imp + "import 'package:mornye/classic/mornye_bottom_bar.dart' as classic;\n")
+
+# Export in the order the list is sorted in
+edit(folder, '''            onSelected: () => _exportAsM3u8(context, title, _savedEntries),
+          ),
+''', '''            onSelected: () => _exportAsM3u8(context, title, _savedEntries),
+          ),
+          ContextMenuAction(
+            icon: Icons.sort,
+            label: 'Export in current sort order',
+            onSelected: () => _exportAsM3u8(
+              context,
+              title,
+              _sortedEntries(
+                _savedEntries,
+                ref.read(collectionTrackSortsProvider)[_sortKey] ??
+                    CollectionTrackSort.custom,
+              ),
+            ),
+          ),
+''')
+
+# "Go to artist" with several artists asks which one
+edit('lib/controllers/clickable_metadata.dart', '''  if (artistName.trim().isEmpty) {
+    _showUnavailable(context, context.l10n.trackArtist);
+    return;
+  }
+
+''', '''  if (artistName.trim().isEmpty) {
+    _showUnavailable(context, context.l10n.trackArtist);
+    return;
+  }
+
+  if (_buildArtistTapTargets(artistName, artistId).length > 1) {
+    await navigateToArtistCredits(
+      context,
+      artistNames: artistName,
+      artistIds: artistId,
+      extensionId: extensionId,
+    );
+    return;
+  }
+
+''')
 
 print('patched')

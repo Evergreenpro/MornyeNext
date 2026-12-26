@@ -188,7 +188,7 @@ edit(header, 'final VoidCallback onDownloadAll;', 'final VoidCallback? onDownloa
 edit(header, 'final download = HeaderFilledButton(', 'final Widget download = onDownloadAll == null\n        ? const SizedBox.shrink()\n        : HeaderFilledButton(')
 playlist = 'lib/screens/playlist_screen.dart'
 edit(playlist, '  Widget _buildPage(BuildContext context) {\n', """  String? _checkedTracks;
-  bool _allSaved = false;
+  bool _allSaved = true;
 
   void _checkSaved() {
     final key = _tracks.map((t) => t.id).join(',');
@@ -244,31 +244,23 @@ edit(folder, '''          networkOfflineTracksAction(context, ref, tracks),
           if (isPlaylistMode)
             ContextMenuAction(
               icon: Icons.download_for_offline_outlined,
-              label: 'Show undownloaded songs',
-              onSelected: () => enhancerShowUndownloaded(context, ref, title, tracks),
+              label: _missingIds == null
+                  ? 'Show undownloaded songs'
+                  : 'Show all songs',
+              onSelected: () async {
+                if (_missingIds != null) {
+                  setState(() => _missingIds = null);
+                  return;
+                }
+                final missing = await enhancerMissing(ref, _folderData.tracks);
+                if (mounted) {
+                  setState(() => _missingIds = {for (final t in missing) t.id});
+                }
+              },
             ),
 ''')
 
 # Hide Download on your own playlists too
-edit(folder, '''  Widget _buildDownloadAllCenterButton(List<Track> tracks) {
-    return HeaderCircleButton(''', '''  String? _savedKey;
-  bool _playlistSaved = false;
-
-  Widget _buildDownloadAllCenterButton(List<Track> tracks) {
-    if (enhancerHideDownload.value) {
-      final key = '${identityHashCode(ref.read(downloadHistoryProvider))}:'
-          '${tracks.map((t) => t.id).join(',')}';
-      if (key != _savedKey) {
-        _savedKey = key;
-        enhancerAllDownloaded(ref, tracks).then((saved) {
-          if (mounted && saved != _playlistSaved) {
-            setState(() => _playlistSaved = saved);
-          }
-        });
-      }
-      if (_playlistSaved) return const SizedBox.shrink();
-    }
-    return HeaderCircleButton(''')
 add_import(folder)
 if "providers/download_history_provider.dart" not in (root / folder).read_text():
     add_import(folder, "import 'package:mornye/providers/download_history_provider.dart';\n")
@@ -423,6 +415,90 @@ edit('lib/controllers/clickable_metadata.dart', '''  if (artistName.trim().isEmp
     return;
   }
 
+''')
+
+# Search box, undownloaded filter and the Download button's visibility
+edit(folder, '  Object? _playlistLoadError;\n', '''  Object? _playlistLoadError;
+  String _enhancerQuery = '';
+  Set<String>? _missingIds;
+  String? _savedKey;
+  bool _playlistSaved = true; // hidden until something turns out missing
+
+  void _checkPlaylistSaved(List<Track> tracks) {
+    if (!enhancerHideDownload.value) return;
+    final key = '${identityHashCode(ref.read(downloadHistoryProvider))}:'
+        '${tracks.map((t) => t.id).join(',')}';
+    if (key == _savedKey) return;
+    _savedKey = key;
+    enhancerAllDownloaded(ref, tracks).then((saved) {
+      if (mounted && saved != _playlistSaved) {
+        setState(() => _playlistSaved = saved);
+      }
+    });
+  }
+''')
+edit(folder, '    entries = _orderDraft ?? _sortedEntries(entries, sort);\n', '''    entries = _orderDraft ?? _sortedEntries(entries, sort);
+    _checkPlaylistSaved([for (final entry in entries) entry.track]);
+    if (!_editingOrder && (_enhancerQuery.isNotEmpty || _missingIds != null)) {
+      entries = [
+        for (final entry in entries)
+          if ((_missingIds?.contains(entry.track.id) ?? true) &&
+              '${entry.track.name} ${entry.track.artistName} ${entry.track.albumName}'
+                  .toLowerCase()
+                  .contains(_enhancerQuery))
+            entry,
+      ];
+    }
+''')
+edit(folder, '        if (loadingPlaylist)\n', '''        if (widget.mode == LibraryTracksFolderMode.playlist && !_editingOrder)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: Column(
+                children: [
+                  TextField(
+                    key: const ValueKey('next-playlist-search'),
+                    decoration: const InputDecoration(
+                      prefixIcon: Icon(Icons.search),
+                      hintText: 'Search this playlist',
+                    ),
+                    onChanged: (value) => setState(
+                      () => _enhancerQuery = value.trim().toLowerCase(),
+                    ),
+                  ),
+                  if (_missingIds != null)
+                    InputChip(
+                      label: const Text('Undownloaded only'),
+                      onDeleted: () => setState(() => _missingIds = null),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        if (loadingPlaylist)
+''')
+# Without Download, Shuffle and Play are the same size, so they sit centred
+edit(folder, '''      actions: entries.isEmpty || _editingOrder
+          ? null
+          : plain
+''', '''      actions: entries.isEmpty || _editingOrder
+          ? null
+          : enhancerHideDownload.value && _playlistSaved
+          ? ExpressiveButtonGroup(
+              flexible: const {0, 1},
+              spacing: 8,
+              children: [
+                HeaderFilledButton(
+                  key: const ValueKey('collection-shuffle'),
+                  icon: Icons.shuffle,
+                  label: context.l10n.actionShuffle,
+                  tonal: true,
+                  onPressed: () => _shuffleAll(_folderData.tracks),
+                ),
+                _buildPlayAllCenterButton(_folderData.tracks),
+              ],
+            )
+          : plain
 ''')
 
 print('patched')

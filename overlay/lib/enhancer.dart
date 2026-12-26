@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:mornye/providers/music_player_provider.dart';
 import 'package:mornye/providers/playback_provider.dart';
+import 'package:mornye/providers/collection_track_sort_provider.dart';
 import 'package:mornye/services/m3u_playlist_service.dart';
 import 'dart:convert';
 import 'dart:io';
@@ -112,6 +113,7 @@ Future<void> loadEnhancer() =>
       if (base != null) _baseColor = Color(base);
       _m3uFolder = prefs.getString('enhancer_m3u_folder');
       _m3uOn = prefs.getBool('enhancer_m3u') ?? false;
+      _m3uSorted = prefs.getBool('enhancer_m3u_sorted') ?? false;
     });
 
 /// Bumped when an option changes, for widgets that cache what they draw.
@@ -421,7 +423,7 @@ class _EnhancerAccentTileState extends State<EnhancerAccentTile> {
 }
 
 /// The songs with no file here, found the way playback finds files.
-Future<List<Track>> _missing(WidgetRef ref, List<Track> tracks) async {
+Future<List<Track>> enhancerMissing(WidgetRef ref, List<Track> tracks) async {
   final paths = await ref
       .read(playbackProvider.notifier)
       .resolveTrackFilePaths(tracks);
@@ -432,47 +434,7 @@ Future<List<Track>> _missing(WidgetRef ref, List<Track> tracks) async {
 }
 
 Future<bool> enhancerAllDownloaded(WidgetRef ref, List<Track> tracks) async =>
-    tracks.isNotEmpty && (await _missing(ref, tracks)).isEmpty;
-
-void enhancerShowUndownloaded(
-  BuildContext context,
-  WidgetRef ref,
-  String title,
-  List<Track> tracks,
-) {
-  final missing = _missing(ref, tracks);
-  Navigator.of(context).push(
-    MaterialPageRoute<void>(
-      builder: (_) => Scaffold(
-        appBar: AppBar(title: Text('Not downloaded: $title')),
-        body: FutureBuilder<List<Track>>(
-          future: missing,
-          builder: (context, snapshot) {
-            final songs = snapshot.data;
-            if (songs == null) {
-              return Center(
-                child: Text(snapshot.hasError ? 'Could not check' : 'Checking…'),
-              );
-            }
-            if (songs.isEmpty) {
-              return const Center(child: Text('Everything is downloaded'));
-            }
-            return ListView(
-              padding: const EdgeInsets.only(bottom: 120),
-              children: [
-                for (final song in songs)
-                  ListTile(
-                    title: Text(song.name),
-                    subtitle: Text(song.artistName),
-                  ),
-              ],
-            );
-          },
-        ),
-      ),
-    ),
-  );
-}
+    tracks.isNotEmpty && (await enhancerMissing(ref, tracks)).isEmpty;
 
 /// After a Library scan: records the playlist songs that have a file here.
 Future<void> enhancerLinkPlaylists(Ref ref) async {
@@ -974,6 +936,7 @@ class _ColorDialogState extends State<_ColorDialog> {
 // ------------------------------------------------------------ M3U8 export
 
 bool _m3uOn = false;
+bool _m3uSorted = false;
 String? _m3uFolder;
 Timer? _m3uTimer;
 
@@ -998,37 +961,64 @@ Map<String, String> _fileNames(Iterable<(String, String)> playlists) {
   return names;
 }
 
-String _songs(Iterable<Track> tracks) => [
-  for (final track in tracks) '${track.name}|${track.artistName}',
-].join('\n');
+String _songKey(Track track) =>
+    '${track.name}|${track.artistName}'.toLowerCase();
 
-/// The songs a playlist file holds, in order. Lines added by other apps count.
-List<Track> _readPlaylist(String content) {
-  final tracks = <Track>[];
-  var ownPathNext = false;
-  var info = '';
-  for (final raw in content.split('\n')) {
-    final line = raw.trim();
-    if (line.startsWith('#MORNYE:') || line.startsWith('#MORNYE-ONLY:')) {
-      tracks.add(
-        Track.fromJson(
-          jsonDecode(line.substring(line.indexOf(':') + 1))
-              as Map<String, dynamic>,
-        ),
-      );
-      ownPathNext = line.startsWith('#MORNYE:');
-      info = '';
-    } else if (line.startsWith('#EXTINF:')) {
-      info = line;
-    } else if (line.isNotEmpty && !line.startsWith('#')) {
-      if (!ownPathNext) {
-        tracks.addAll(M3uPlaylistService.parseM3u('$info\n$line'));
-      }
-      ownPathNext = false;
-      info = '';
-    }
+/// Which of [tracks] have a file on this device.
+Future<List<String?>> _paths(Ref ref, List<Track> tracks) => ref
+    .read(playbackProvider.notifier)
+    .resolveTrackFilePaths(tracks);
+
+/// What the playlist should hold for [file], or null when it already matches.
+/// Songs with no download are not in the file, so they are always kept.
+Future<List<Track>?> _fromFile(
+  Ref ref,
+  List<Track> current,
+  List<Track> file,
+) async {
+  final paths = await _paths(ref, current);
+  final saved = [
+    for (var i = 0; i < current.length; i++)
+      if (paths[i] != null) _songKey(current[i]),
+  ];
+  final left = <String, List<Track>>{};
+  for (final track in current) {
+    (left[_songKey(track)] ??= []).add(track);
   }
-  return tracks;
+  final listed = <Track>[
+    for (final track in file)
+      left[_songKey(track)]?.isNotEmpty == true
+          ? left[_songKey(track)]!.removeAt(0)
+          : track,
+  ];
+  final wanted = [for (final track in file) _songKey(track)];
+  final known = <String, int>{};
+  for (final track in current) {
+    known.update(_songKey(track), (n) => n + 1, ifAbsent: () => 1);
+  }
+  var added = false;
+  for (final key in wanted) {
+    final n = known[key] ?? 0;
+    if (n == 0) added = true;
+    known[key] = n - 1;
+  }
+  final remaining = [...wanted];
+  var removed = false;
+  for (final key in saved) {
+    if (!remaining.remove(key)) removed = true;
+  }
+  // With sorted export the file's order is the view's, not the playlist's
+  final moved =
+      !_m3uSorted &&
+      wanted.where(saved.contains).join('\n') != saved.join('\n');
+  if (!added && !removed && !moved) return null;
+  return [
+    ...listed,
+    for (var i = 0; i < current.length; i++)
+      if (paths[i] == null &&
+          (left[_songKey(current[i])]?.remove(current[i]) ?? false))
+        current[i],
+  ];
 }
 
 /// Files are the source of truth: brings the library in line with them.
@@ -1077,21 +1067,24 @@ Future<void> enhancerSync(Ref ref) async {
       var id = byName[name];
       // First meeting of a playlist and a file: the app's copy is written out
       if (id != null && !known.contains(name)) continue;
-      final songs = _readPlaylist(await file.readAsString());
+      final songs = M3uPlaylistService.parseM3u(await file.readAsString());
       id ??= await notifier.createPlaylist(name);
       await notifier.ensurePlaylistLoaded(id);
       var playlist = ref.read(libraryCollectionsProvider).playlistById(id);
       if (playlist == null) continue;
-      if (_songs(playlist.tracks.map((e) => e.track)) != _songs(songs)) {
+      final wanted = await _fromFile(ref, [
+        for (final entry in playlist.tracks) entry.track,
+      ], songs);
+      if (wanted != null) {
         if (playlist.tracks.isNotEmpty) {
           await notifier.removeTracksFromPlaylist(id, [
             for (final entry in playlist.tracks) entry.key,
           ]);
         }
-        if (songs.isNotEmpty) {
+        if (wanted.isNotEmpty) {
           await notifier.addTracksToPlaylist(
             id,
-            songs,
+            wanted,
             preserveOccurrences: true,
           );
         }
@@ -1138,27 +1131,36 @@ Future<void> _writePlaylists(Ref ref) async {
     final playlists = ref.read(libraryCollectionsProvider).playlists;
     final names = _fileNames([for (final p in playlists) (p.id, p.name)]);
     for (final playlist in playlists) {
-      final tracks = [for (final entry in playlist.tracks) entry.track];
-      final paths = await ref
-          .read(playbackProvider.notifier)
-          .resolveTrackFilePaths(tracks);
+      final shown = _m3uSorted
+          ? sortCollectionEntries(
+              playlist.tracks,
+              ref.read(collectionTrackSortsProvider)[playlistTrackSortKey(
+                    playlist.id,
+                  )] ??
+                  CollectionTrackSort.custom,
+            )
+          : playlist.tracks;
+      final tracks = [for (final entry in shown) entry.track];
+      final paths = await _paths(ref, tracks);
       final text = StringBuffer('#EXTM3U\n');
       for (var i = 0; i < tracks.length; i++) {
+        final found = paths[i];
+        if (found == null) continue;
+        final path = M3uPlaylistService.exportPathFor(found);
+        if (path == null) continue;
         final track = tracks[i];
-        final path = paths[i] == null
-            ? null
-            : M3uPlaylistService.exportPathFor(paths[i]!);
-        final data = jsonEncode(track.toJson());
-        if (path == null) {
-          text.writeln('#MORNYE-ONLY:$data');
-        } else {
-          text
-            ..writeln('#MORNYE:$data')
-            ..writeln(
-              '#EXTINF:${track.duration},${track.artistName} - ${track.name}',
-            )
-            ..writeln(path);
-        }
+        final artist = track.artistName.trim();
+        text
+          ..writeln(
+            '#EXTINF:${track.duration > 0 ? track.duration : -1},'
+            '${artist.isEmpty ? track.name : '$artist - ${track.name}'}',
+          )
+          // Beside the music, only the file name, like Mornye's own export
+          ..writeln(
+            path.startsWith('$folder/')
+                ? path.substring(folder.length + 1)
+                : path,
+          );
       }
       final stem = names[playlist.id]!;
       await File('$folder/$stem.m3u8').writeAsString(text.toString());
@@ -1189,6 +1191,10 @@ void enhancerStartPlaylistSync(WidgetRef ref) => ref.read(_playlistSync);
 
 final _playlistSync = Provider<Ref>((ref) {
   final listener = AppLifecycleListener(onResume: () => enhancerSync(ref));
+  ref.listen(
+    collectionTrackSortsProvider,
+    (_, _) => enhancerExportPlaylists(ref),
+  );
   ref.onDispose(listener.dispose);
   unawaited(enhancerSync(ref));
   return ref;
@@ -1243,6 +1249,19 @@ class _M3uSettingsState extends ConsumerState<_M3uSettings> {
           onChanged: (value) {
             setState(() => _m3uOn = value);
             _start();
+          },
+        ),
+        SettingsSwitchItem(
+          title: 'Save in the current sort order',
+          subtitle: 'Files follow the sort picked in each playlist',
+          value: _m3uSorted,
+          onChanged: (value) async {
+            setState(() => _m3uSorted = value);
+            final prefs = await SharedPreferences.getInstance();
+            await prefs.setBool('enhancer_m3u_sorted', value);
+            if (_m3uOn) {
+              enhancerExportPlaylists(ref.read(_playlistSync));
+            }
           },
         ),
         ListTile(

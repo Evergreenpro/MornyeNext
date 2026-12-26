@@ -374,6 +374,7 @@ for name in classic:
     code = code.replace('ref.watch(mornyeLiquidGlassProvider)', 'true')
     code = code.replace('ref.watch(mornyeGlassLevelProvider)', 'MornyeGlassLevel.liquid')
     code = code.replace('widget.blurEnabled', 'true')
+    code = code.replace('onRelease: _onHorizontalRelease,', 'onRelease: (d, t) { _onHorizontalRelease(d, t); return t.abs() >= 48 || (d.primaryVelocity ?? 0).abs() >= 550; },')
     (root / f'lib/classic/{name}.dart').write_text(code)
 
 shell = 'lib/screens/main_shell.dart'

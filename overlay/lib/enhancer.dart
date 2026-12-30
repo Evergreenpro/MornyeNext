@@ -5,13 +5,15 @@ import 'package:file_picker/file_picker.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:mornye/providers/music_player_provider.dart';
 import 'package:mornye/providers/playback_provider.dart';
+import 'package:mornye/providers/preview_player_provider.dart';
 import 'package:mornye/providers/collection_track_sort_provider.dart';
 import 'package:mornye/services/m3u_playlist_service.dart';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:crypto/crypto.dart';
-import 'package:flutter/widgets.dart' show AppLifecycleListener, mornyeIconHook;
+import 'package:flutter/widgets.dart' show mornyeIconHook;
 import 'package:mornye/models/download_history.dart';
 import 'package:mornye/models/track.dart';
 import 'package:mornye/providers/download_history_provider.dart';
@@ -940,7 +942,6 @@ bool _m3uSorted = false;
 String? _m3uFolder;
 Timer? _m3uTimer;
 
-bool _syncing = false;
 
 /// What the last save or read did, shown under the switch.
 final _m3uStatus = ValueNotifier<String>('');
@@ -961,167 +962,34 @@ Map<String, String> _fileNames(Iterable<(String, String)> playlists) {
   return names;
 }
 
-String _songKey(Track track) =>
-    '${track.name}|${track.artistName}'.toLowerCase();
-
 /// Which of [tracks] have a file on this device.
 Future<List<String?>> _paths(Ref ref, List<Track> tracks) => ref
     .read(playbackProvider.notifier)
     .resolveTrackFilePaths(tracks);
 
-/// What the playlist should hold for [file], or null when it already matches.
-/// Songs with no download are not in the file, so they are always kept.
-Future<List<Track>?> _fromFile(
-  Ref ref,
-  List<Track> current,
-  List<Track> file,
-) async {
-  final paths = await _paths(ref, current);
-  final saved = [
-    for (var i = 0; i < current.length; i++)
-      if (paths[i] != null) _songKey(current[i]),
-  ];
-  final left = <String, List<Track>>{};
-  for (final track in current) {
-    (left[_songKey(track)] ??= []).add(track);
-  }
-  final listed = <Track>[
-    for (final track in file)
-      left[_songKey(track)]?.isNotEmpty == true
-          ? left[_songKey(track)]!.removeAt(0)
-          : track,
-  ];
-  final wanted = [for (final track in file) _songKey(track)];
-  final known = <String, int>{};
-  for (final track in current) {
-    known.update(_songKey(track), (n) => n + 1, ifAbsent: () => 1);
-  }
-  var added = false;
-  for (final key in wanted) {
-    final n = known[key] ?? 0;
-    if (n == 0) added = true;
-    known[key] = n - 1;
-  }
-  final remaining = [...wanted];
-  var removed = false;
-  for (final key in saved) {
-    if (!remaining.remove(key)) removed = true;
-  }
-  // With sorted export the file's order is the view's, not the playlist's
-  final moved =
-      !_m3uSorted &&
-      wanted.where(saved.contains).join('\n') != saved.join('\n');
-  if (!added && !removed && !moved) return null;
-  return [
-    ...listed,
-    for (var i = 0; i < current.length; i++)
-      if (paths[i] == null &&
-          (left[_songKey(current[i])]?.remove(current[i]) ?? false))
-        current[i],
-  ];
-}
-
-/// Files are the source of truth: brings the library in line with them.
-Future<void> enhancerSync(Ref ref) async {
-  await loadEnhancer();
-  final folder = _m3uFolder;
-  if (!_m3uOn || folder == null || _syncing || !ref.mounted) return;
-  _syncing = true;
-  try {
-    final directory = Directory(folder);
-    if (!await directory.exists()) return;
-    final files = <String, File>{};
-    await for (final entry in directory.list()) {
-      final name = entry.path.split(Platform.pathSeparator).last;
-      if (entry is File && name.toLowerCase().endsWith('.m3u8')) {
-        files[name.substring(0, name.length - 5)] = entry;
-      }
-    }
-    final prefs = await SharedPreferences.getInstance();
-    final known = prefs.getStringList('enhancer_m3u_names') ?? const <String>[];
-    final notifier = ref.read(libraryCollectionsProvider.notifier);
-    await notifier.ensurePlaylistLoaded(''); // waits for the library itself
-    await notifier.ensurePlaylistsLoaded([
-      for (final p in ref.read(libraryCollectionsProvider).playlists) p.id,
-    ]);
-    final byName = {
-      for (final MapEntry(key: id, value: stem) in _fileNames([
-        for (final p in ref.read(libraryCollectionsProvider).playlists)
-          (p.id, p.name),
-      ]).entries)
-        stem: id,
-    };
-
-    // A file that was deleted takes its playlist with it. An empty folder is
-    // treated as a mistake, never as "delete everything".
-    if (files.isNotEmpty) {
-      for (final name in known) {
-        final id = byName[name];
-        if (!files.containsKey(name) && id != null) {
-          await notifier.deletePlaylists([id]);
-        }
-      }
-    }
-
-    for (final MapEntry(key: name, value: file) in files.entries) {
-      var id = byName[name];
-      // First meeting of a playlist and a file: the app's copy is written out
-      if (id != null && !known.contains(name)) continue;
-      final songs = M3uPlaylistService.parseM3u(await file.readAsString());
-      id ??= await notifier.createPlaylist(name);
-      await notifier.ensurePlaylistLoaded(id);
-      var playlist = ref.read(libraryCollectionsProvider).playlistById(id);
-      if (playlist == null) continue;
-      final wanted = await _fromFile(ref, [
-        for (final entry in playlist.tracks) entry.track,
-      ], songs);
-      if (wanted != null) {
-        if (playlist.tracks.isNotEmpty) {
-          await notifier.removeTracksFromPlaylist(id, [
-            for (final entry in playlist.tracks) entry.key,
-          ]);
-        }
-        if (wanted.isNotEmpty) {
-          await notifier.addTracksToPlaylist(
-            id,
-            wanted,
-            preserveOccurrences: true,
-          );
-        }
-      }
-      for (final type in const ['jpg', 'jpeg', 'png']) {
-        final image = File('$folder/$name.$type');
-        if (!await image.exists()) continue;
-        final current = playlist.coverImagePath;
-        if (current == null ||
-            !await File(current).exists() ||
-            sha1.convert(await File(current).readAsBytes()) !=
-                sha1.convert(await image.readAsBytes())) {
-          await notifier.setPlaylistCover(id, image.path);
-        }
-        break;
-      }
-    }
-  } catch (error) {
-    _m3uStatus.value = 'Could not read the folder: $error';
+/// Writes beside the file, then swaps it in, so a force stop never leaves
+/// half a playlist behind. Unchanged files are left alone.
+Future<void> _replace(String path, List<int> bytes) async {
+  final file = File(path);
+  if (await file.exists() &&
+      sha1.convert(await file.readAsBytes()) == sha1.convert(bytes)) {
     return;
-  } finally {
-    _syncing = false;
   }
-  enhancerExportPlaylists(ref);
+  final part = File('$path.tmp');
+  await part.writeAsBytes(bytes, flush: true);
+  await part.rename(path);
 }
 
 /// Called after every change to the library's playlists.
 void enhancerExportPlaylists(Ref ref) {
-  if (_syncing) return;
   _m3uTimer?.cancel();
-  _m3uTimer = Timer(const Duration(seconds: 2), () => _writePlaylists(ref));
+  _m3uTimer = Timer(const Duration(milliseconds: 500), () => _writePlaylists(ref));
 }
 
 Future<void> _writePlaylists(Ref ref) async {
   await loadEnhancer();
   final folder = _m3uFolder;
-  if (!_m3uOn || folder == null || _syncing || !ref.mounted) return;
+  if (!_m3uOn || folder == null || !ref.mounted) return;
   try {
     final notifier = ref.read(libraryCollectionsProvider.notifier);
     await notifier.ensurePlaylistLoaded('');
@@ -1163,11 +1031,10 @@ Future<void> _writePlaylists(Ref ref) async {
           );
       }
       final stem = names[playlist.id]!;
-      await File('$folder/$stem.m3u8').writeAsString(text.toString());
+      await _replace('$folder/$stem.m3u8', utf8.encode(text.toString()));
       final cover = playlist.coverImagePath;
       if (cover != null && await File(cover).exists()) {
-        final bytes = await File(cover).readAsBytes();
-        await File('$folder/$stem.jpg').writeAsBytes(bytes);
+        await _replace('$folder/$stem.jpg', await File(cover).readAsBytes());
       }
     }
     // Deleted or renamed in the app: remove what was written for the old name
@@ -1186,17 +1053,14 @@ Future<void> _writePlaylists(Ref ref) async {
   }
 }
 
-/// Reads the folder at launch and every time the app comes back.
+/// Rewrites sorted files when a playlist's sort changes.
 void enhancerStartPlaylistSync(WidgetRef ref) => ref.read(_playlistSync);
 
 final _playlistSync = Provider<Ref>((ref) {
-  final listener = AppLifecycleListener(onResume: () => enhancerSync(ref));
   ref.listen(
     collectionTrackSortsProvider,
     (_, _) => enhancerExportPlaylists(ref),
   );
-  ref.onDispose(listener.dispose);
-  unawaited(enhancerSync(ref));
   return ref;
 });
 
@@ -1227,12 +1091,9 @@ class _M3uSettingsState extends ConsumerState<_M3uSettings> {
     if (!mounted) return;
     setState(() {});
     await prefs.setString('enhancer_m3u_folder', _m3uFolder!);
-    // Turning it on: the app's playlists are written out first
-    await prefs.remove('enhancer_m3u_names');
     _m3uStatus.value = 'Saving…';
     final Ref store = ref.read(_playlistSync);
     await _writePlaylists(store);
-    await enhancerSync(store);
   }
 
   @override
@@ -1243,7 +1104,7 @@ class _M3uSettingsState extends ConsumerState<_M3uSettings> {
         SettingsSwitchItem(
           title: 'Save playlists as M3U8',
           subtitle: status.isEmpty
-              ? 'Your playlists follow the files in the folder'
+              ? 'Writes a file when a playlist changes'
               : status,
           value: _m3uOn,
           onChanged: (value) {
@@ -1280,3 +1141,162 @@ class _M3uSettingsState extends ConsumerState<_M3uSettings> {
   );
 }
 
+
+// --------------------------------------------------------- Preview controls
+
+/// Puts play/pause and a seekable wave under the song being previewed.
+class EnhancerPreviewRow extends ConsumerWidget {
+  const EnhancerPreviewRow({super.key, required this.url, required this.child});
+
+  final String? url;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final active = ref.watch(
+      previewPlayerProvider.select((s) => s.isActiveUrl(url?.trim())),
+    );
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [child, if (active) const _PreviewStrip()],
+    );
+  }
+}
+
+class _PreviewStrip extends ConsumerStatefulWidget {
+  const _PreviewStrip();
+
+  @override
+  ConsumerState<_PreviewStrip> createState() => _PreviewStripState();
+}
+
+class _PreviewStripState extends ConsumerState<_PreviewStrip>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _wave = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1200),
+  );
+  double? _drag;
+
+  @override
+  void dispose() {
+    _wave.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = ref.watch(previewPlayerProvider);
+    final player = ref.read(previewPlayerProvider.notifier);
+    final playing = state.status == PreviewStatus.playing;
+    if (playing && !_wave.isAnimating) _wave.repeat();
+    if (!playing && _wave.isAnimating) _wave.stop();
+
+    final total = state.duration.inMilliseconds;
+    final at = total == 0
+        ? 0.0
+        : (state.position.inMilliseconds / total).clamp(0.0, 1.0);
+    final shown = _drag ?? at;
+    final seconds = (shown * total / 1000).round();
+    final scheme = Theme.of(context).colorScheme;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 16, 8),
+      child: Row(
+        children: [
+          IconButton(
+            tooltip: playing ? 'Pause preview' : 'Play preview',
+            onPressed: state.status == PreviewStatus.loading
+                ? null
+                : () => playing ? player.pause() : player.resume(),
+            icon: Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded),
+          ),
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, size) {
+                double fraction(Offset point) =>
+                    (point.dx / size.maxWidth).clamp(0.0, 1.0);
+                void seek(double to) {
+                  if (total > 0) {
+                    player.seek(Duration(milliseconds: (to * total).round()));
+                  }
+                }
+
+                return GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapUp: (d) => seek(fraction(d.localPosition)),
+                  onHorizontalDragUpdate: (d) =>
+                      setState(() => _drag = fraction(d.localPosition)),
+                  onHorizontalDragEnd: (_) {
+                    final to = _drag;
+                    setState(() => _drag = null);
+                    if (to != null) seek(to);
+                  },
+                  onHorizontalDragCancel: () => setState(() => _drag = null),
+                  child: SizedBox(
+                    height: 36,
+                    child: CustomPaint(
+                      size: Size(size.maxWidth, 36),
+                      painter: _WavePainter(
+                        _wave,
+                        shown,
+                        scheme.primary,
+                        scheme.onSurface.withValues(alpha: 0.25),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          const SizedBox(width: 12),
+          Text(
+            '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}',
+            style: Theme.of(context).textTheme.labelSmall,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Moving bars, filled up to the playhead. They are decoration, not analysis.
+class _WavePainter extends CustomPainter {
+  _WavePainter(this.phase, this.progress, this.played, this.rest)
+    : super(repaint: phase);
+
+  final Animation<double> phase;
+  final double progress;
+  final Color played;
+  final Color rest;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const step = 5.0;
+    final paint = Paint()
+      ..strokeWidth = 3
+      ..strokeCap = StrokeCap.round;
+    final turn = phase.value * 2 * math.pi;
+    for (var x = 2.0, i = 0; x < size.width; x += step, i++) {
+      final shape = 0.35 + 0.65 * math.sin(i * 0.53).abs();
+      final move = 0.65 + 0.35 * math.sin(turn + i * 0.8);
+      final half = size.height / 2 * shape * move;
+      paint.color = x / size.width <= progress ? played : rest;
+      canvas.drawLine(
+        Offset(x, size.height / 2 - half),
+        Offset(x, size.height / 2 + half),
+        paint,
+      );
+    }
+    canvas.drawCircle(
+      Offset(size.width * progress, size.height / 2),
+      6,
+      Paint()..color = played,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_WavePainter old) =>
+      old.progress != progress || old.played != played || old.rest != rest;
+}

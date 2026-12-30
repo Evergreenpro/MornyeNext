@@ -488,6 +488,7 @@ edit(folder, '''      actions: entries.isEmpty || _editingOrder
               flexible: const {0, 1},
               spacing: 8,
               children: [
+                _buildPlayAllCenterButton(_folderData.tracks),
                 HeaderFilledButton(
                   key: const ValueKey('collection-shuffle'),
                   icon: Icons.shuffle,
@@ -495,10 +496,84 @@ edit(folder, '''      actions: entries.isEmpty || _editingOrder
                   tonal: true,
                   onPressed: () => _shuffleAll(_folderData.tracks),
                 ),
-                _buildPlayAllCenterButton(_folderData.tracks),
               ],
             )
           : plain
 ''')
+
+# Swap Shuffle and Play when Download is showing too
+edit(folder, '''                _buildShuffleButton(),
+                _buildPlayAllCenterButton(_folderData.tracks),
+                _buildDownloadAllCenterButton(_folderData.tracks),
+''', '''                _buildPlayAllCenterButton(_folderData.tracks),
+                _buildShuffleButton(),
+                _buildDownloadAllCenterButton(_folderData.tracks),
+''')
+edit(folder, '''                _buildDownloadAllCenterButton(_folderData.tracks),
+                _buildPlayAllCenterButton(_folderData.tracks),
+                _buildShuffleButton(),
+''', '''                _buildDownloadAllCenterButton(_folderData.tracks),
+                HeaderFilledButton(
+                  key: const ValueKey('collection-shuffle'),
+                  icon: Icons.shuffle,
+                  label: context.l10n.actionShuffle,
+                  tonal: true,
+                  onPressed: () => _shuffleAll(_folderData.tracks),
+                ),
+                HeaderCircleButton(
+                  icon: Icons.play_arrow_rounded,
+                  tooltip: context.l10n.tooltipPlay,
+                  tonal: true,
+                  onPressed: () => _playAll(_folderData.tracks),
+                ),
+''')
+
+# Preview controls under the song
+edit('lib/providers/preview_player_provider.dart', '  Future<void> pause() async {\n', '''  Future<void> seek(Duration position) async {
+    final player = _player;
+    if (player == null || !state.isActive) return;
+    try {
+      await player.seek(position);
+      state = state.copyWith(position: position);
+    } catch (e) {
+      _log.w('Failed to seek preview: $e');
+    }
+  }
+
+  Future<void> pause() async {
+''')
+
+def wrap_row(path, cls, url):
+    f = root / path
+    text = f.read_text()
+    head = '  @override\n  Widget build(BuildContext context, WidgetRef ref) {\n'
+    start = text.find(f'class {cls} extends ')
+    at = text.find(head, start)
+    if start < 0 or at < 0:
+        sys.exit(f'{path}: no {cls} row')
+    wrapped = ('  @override\n  Widget build(BuildContext context, WidgetRef ref) =>\n'
+               f'      EnhancerPreviewRow(url: {url}, child: _row(context, ref));\n\n'
+               '  Widget _row(BuildContext context, WidgetRef ref) {\n')
+    f.write_text(text[:at] + wrapped + text[at + len(head):])
+    if imp not in f.read_text():
+        add_import(path)
+
+wrap_row('lib/widgets/track_list_tile.dart', 'TrackListTile', 'track.previewUrl')
+wrap_row('lib/widgets/collection_suggestions_section.dart', '_SuggestionRow', 'track.previewUrl')
+wrap_row(folder, '_CollectionTrackTile', 'entry.track.previewUrl')
+
+# The home list is a part of home_tab.dart, which holds its imports
+home = root / 'lib/screens/home_tab_widgets.dart'
+text = home.read_text()
+head = '  @override\n  Widget build(BuildContext context, WidgetRef ref) {\n'
+at = text.find(head, text.find('class _TrackItemWithStatus extends '))
+home.write_text(text[:at] + '''  @override
+  Widget build(BuildContext context, WidgetRef ref) =>
+      EnhancerPreviewRow(url: track.previewUrl, child: _row(context, ref));
+
+  Widget _row(BuildContext context, WidgetRef ref) {
+''' + text[at + len(head):])
+if imp not in (root / 'lib/screens/home_tab.dart').read_text():
+    add_import('lib/screens/home_tab.dart')
 
 print('patched')
